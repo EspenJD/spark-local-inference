@@ -193,6 +193,9 @@ impl Fixture {
         for graph in &mut graphs {
             graph.estimated_duration_ns = 1000;
         }
+        scheduler
+            .advance_to(super::super::observation::monotonic_ns())
+            .unwrap();
         scheduler.measured_graph_durations(&graphs).unwrap();
         let (_admin_tx, admin_rx) = mpsc::channel();
         let mut worker = Worker::new(
