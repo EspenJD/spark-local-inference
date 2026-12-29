@@ -16488,46 +16488,6 @@ fn vision_ttft_engine(active: usize, prefill_chunk_size: usize) -> RequestSchedu
     s
 }
 
-fn run_vision_step(s: &mut RequestScheduler) -> ScheduledPlan {
-    let plan = s.plan().expect("scheduler has executable work");
-    let fence = Fence(s.submitted.0 + 1);
-    s.commit(&plan, fence).unwrap();
-    let mut records = vec![CompletionRecord::default(); s.limits.request_capacity()];
-    for (row, lane) in plan.lanes.iter().enumerate() {
-        let kind = plan.lane_kind(row);
-        let r = s.request(lane.request).unwrap();
-        let prefill_end = lane.start_position + lane.tokens as u64;
-        let emitted = usize::from(
-            (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                && prefill_end == r.prompt_tokens as u64)
-                || matches!(kind, GraphKind::Decode | GraphKind::Resume),
-        );
-        records[lane.request.slot as usize] = CompletionRecord {
-            generation: lane.request.generation as i64,
-            submission_sequence: fence.0 as i64,
-            consumed_tokens: match kind {
-                GraphKind::Prefill | GraphKind::TerminalPrefill => prefill_end,
-                GraphKind::Decode | GraphKind::Resume => r.consumed_tokens + 1,
-                _ => r.consumed_tokens,
-            } as i64,
-            generated_tokens: r.generated_tokens as i64 + emitted as i64,
-            token_id: if emitted == 1 { 99 } else { -1 },
-            status: if emitted == 1 && r.generated_tokens + 1 == r.max_new_tokens {
-                2
-            } else {
-                1
-            },
-            ..Default::default()
-        };
-    }
-    s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
-    let output = s.complete(fence, &records, Default::default()).unwrap();
-    for token in output {
-        s.published_output(token.request, fence).unwrap();
-    }
-    plan
-}
-
 #[test]
 fn ttft_guard_skips_unready_vision_request_for_runnable_overdue_prompt() {
     // Under Oldest: an older Vision request waiting on host conditioning must not hold the
@@ -16604,16 +16564,16 @@ fn ttft_guard_skips_unready_vision_request_for_runnable_overdue_prompt() {
     s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
 
     assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(short_text));
-    let first = run_vision_step(&mut s);
+    let first = step(&mut s, 0);
     assert!(first.kind.is_prefill());
     assert_eq!(first.lanes[0].request, short_text);
     assert!(s.ttft_owe_oldest);
 
     // Spend the single interleave round on Decode, then verify the owed turn goes to `long_text`.
-    let decode_step = run_vision_step(&mut s);
+    let decode_step = step(&mut s, 0);
     assert_eq!(decode_step.kind, GraphKind::Decode);
     assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(long_text));
-    let owed = run_vision_step(&mut s);
+    let owed = step(&mut s, 0);
     assert!(owed.kind.is_prefill());
     assert_eq!(owed.lanes[0].request, long_text);
     assert!(!s.ttft_owe_oldest);
@@ -16668,7 +16628,7 @@ fn ttft_guard_skips_window_snapshot_ready_request_for_runnable_overdue_prompt() 
         if req.phase == RequestPhase::Vision && !req.conditioned_inputs_ready {
             s.conditioned_inputs_ready(image, true).unwrap();
         }
-        run_vision_step(&mut s);
+        step(&mut s, 0);
     }
     assert!(s.request(image).unwrap().conditioned_window_ready());
     assert_eq!(s.request(image).unwrap().phase, RequestPhase::Restore);
