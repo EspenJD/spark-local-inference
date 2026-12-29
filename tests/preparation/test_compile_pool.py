@@ -4,6 +4,7 @@
 
 """Compiler workers receive tensor layouts and aliases without tensor contents."""
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -1884,6 +1885,49 @@ def test_nvml_session_is_hoisted_honors_need_memory_false_and_formats_mig_uuids(
     assert counts["mem_info"] == 0
     assert counts["integrated_probe"] == 0
 
+    # Through plan_single_rank_batches + CompilePool together: one memory sweep during planning,
+    # and zero additional memory/integrated probes when constructing each batch pool (both
+    # forward-only and split stage+forward batches).
+    from ignition.preparation import host_memory
+
+    counts.update(init=0, shutdown=0, mem_info=0, integrated_probe=0)
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 72 << 30)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 16)
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    monkeypatch.setattr(
+        compile_pool,
+        "_probe_external_integrated_memory",
+        lambda *_a, **_kw: (
+            counts.__setitem__("integrated_probe", counts["integrated_probe"] + 1),
+            None,
+        )[1],
+    )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (95 << 30, 96 << 30))
+
+    stage_units = [SimpleNamespace(kind="stage", item_key=f"s{i}") for i in range(4)]
+    fwd_units = [SimpleNamespace(kind="forward", item_key=f"f{i}") for i in range(2)]
+    helper_selection = ("GPU-aaaa", "GPU-bbbb", "GPU-cccc")
+    planned = compile_pool.CompilePool.plan_single_rank_batches(
+        "cuda:0",
+        stage_units + fwd_units,
+        compile_gpus=helper_selection,
+    )
+    assert len(planned) == 2
+    assert counts["mem_info"] == 2
+    assert counts["integrated_probe"] == 2
+    for _units, batch_workers, per_gpu_caps in planned:
+        assert per_gpu_caps is not None
+        batch_pool = compile_pool.CompilePool(
+            "cuda:0",
+            workers=batch_workers,
+            compile_gpus=helper_selection,
+            per_gpu_capacities=per_gpu_caps,
+        )
+        assert batch_pool.workers == batch_workers
+    # Opening both pools performed hardware validation without any extra memory sweep.
+    assert counts["mem_info"] == 2
+    assert counts["integrated_probe"] == 2
+
     # _nvml_cuda_cores_for_device formats normalized MIG UUIDs via _format_uuid_env_entry.
     seen_uuid_lookups.clear()
     assert compile_pool._nvml_cuda_cores_for_device("mig-1234", None) == 24064
@@ -2361,6 +2405,12 @@ def test_prepare_many_and_prepare_ranks_wire_jobs_and_inner_compile_threads(monk
     class RecordingManyPool:
         workers = 1
 
+        @classmethod
+        def plan_single_rank_batches(cls, device, missing_items, **kwargs):
+            batch = compile_pool._SingleRankBatch((list(missing_items), 1, None))
+            batch.compile_threads = 13
+            return [batch]
+
         def __init__(self, device, **kwargs):
             seen_many_kwargs.append(kwargs)
 
@@ -2404,6 +2454,8 @@ def test_prepare_many_and_prepare_ranks_wire_jobs_and_inner_compile_threads(monk
         "options": cache_many.options,
         "compile_workers": None,
         "jobs": 1,
+        "workers": 1,
+        "compile_threads": 13,
     }]
 
     # 2. _prepare_ranks computes and passes per-rank compile_threads into CompilePool on >16 GiB UMA.
@@ -2510,4 +2562,904 @@ def test_prepare_many_and_prepare_ranks_wire_jobs_and_inner_compile_threads(monk
     assert seen_ranks_kwargs[0]["compile_threads"] == 13
 
 
+class _SimpleInProcessCudaForward:
+    def __init__(self, x, y, out):
+        self.x = x
+        self.y = y
+        self.out = out
 
+    def __call__(self):
+        self.out.copy_(self.x * 2.0 + self.y)
+
+
+def test_tight_integrated_headroom_applies_only_to_large_shared_with_override(monkeypatch):
+    # >16 GiB unified-memory GPU: override lowers headroom floor from 8 GiB to 2 GiB while
+    # honoring larger explicit headroom_bytes and restoring defaults on exit.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=5, total_gib=121, cpu_limit=8, os_name="posix",
+    )
+    default_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+    assert default_res.headroom == 8 << 30
+    with pytest.raises(MemoryError, match="no capacity"):
+        compile_pool.allocate_workers([default_res], [10], ["spark"])
+
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        tight_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+        assert tight_res.headroom == 2 << 30
+        assert tight_res.min_worker_bytes == (2 << 30) + (256 << 20)
+        assert compile_pool.allocate_workers([tight_res], [10], ["spark"]) == [1]
+
+        explicit_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=4 << 30, compile_workers=4)
+        assert explicit_res.headroom == 4 << 30
+        with pytest.raises(MemoryError, match="no capacity"):
+            compile_pool.allocate_workers([explicit_res], [10], ["spark"])
+
+    restored_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+    assert restored_res.headroom == 8 << 30
+
+    # Discrete GPU keeps the 8 GiB host headroom floor even while worker_device_bytes_override is active.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=64, free_gib=4, total_gib=96, cpu_limit=16, os_name="posix",
+    )
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        discrete_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30, compile_workers=4)
+        assert discrete_res.headroom == 8 << 30
+
+    # <=16 GiB Linux integrated SoC stays on its 128 MiB headroom floor and small-SoC worker budgets.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=2, total_gib=8, cpu_limit=6, os_name="posix",
+    )
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        small_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=0, compile_workers=4)
+        assert (small_res.headroom, small_res.worker_bytes, small_res.min_worker_bytes) == (
+            128 << 20, 2 << 30, 256 << 20,
+        )
+
+
+def test_compile_pool_uses_daemon_executor_only_for_single_worker_tight_integrated(monkeypatch, tmp_path):
+    import concurrent.futures.thread
+    import threading
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import compile_pool
+
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    subproc_creations = []
+    subproc_args = []
+
+    class FakeSubproc:
+        def __init__(self, count, **kwargs):
+            subproc_creations.append(count)
+            self.closed = False
+
+        def submit(self, function, *args):
+            subproc_args.append((function, args))
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self):
+            self.closed = True
+
+    monkeypatch.setattr(subproc_pool, "SubprocPool", FakeSubproc)
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", FakeSubproc)
+
+    # 1. workers=1 + integrated + override active -> _DaemonSerialExecutor in same PID, daemon thread,
+    #    not registered with concurrent.futures.thread._threads_queues, passing in_process=True.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=True))
+    observed = []
+
+    def fake_compile_forward(*args):
+        observed.append((os.getpid(), threading.get_ident(), args[3], args[9] if len(args) > 9 else False))
+
+    monkeypatch.setattr(compile_pool, "_compile_forward", fake_compile_forward)
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        with compile_pool.CompilePool("cuda:0", workers=1) as pool:
+            future = pool.submit(SimpleNamespace(), tmp_path / "tight.bin")
+            assert isinstance(pool.pool, compile_pool._DaemonSerialExecutor)
+            worker_thread = pool.pool._thread
+            assert worker_thread.daemon is True
+            assert worker_thread not in concurrent.futures.thread._threads_queues
+            future.result(timeout=10)
+        assert pool.pool is None
+    assert subproc_creations == []
+    assert len(observed) == 1
+    assert observed[0][0] == os.getpid()
+    assert observed[0][1] != threading.get_ident()
+    assert observed[0][2] == str(tmp_path / "tight.bin")
+    assert observed[0][3] is True
+
+    # 2. Both exception exit and normal __exit__(None, None, None) (as invoked by ExitStack.close()
+    #    in _CompilationHeartbeat.close_compiler) cancel unstarted queued futures and clear pool.
+    for raise_in_block in (True, False):
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocking_compile_forward(*args, _started=started, _release=release):
+            _started.set()
+            _release.wait(timeout=5)
+
+        monkeypatch.setattr(compile_pool, "_compile_forward", blocking_compile_forward)
+        shutdown_calls = []
+        real_shutdown = compile_pool._DaemonSerialExecutor.shutdown
+
+        def tracked_shutdown(self, wait=True, *, cancel_futures=False, _release=release):
+            shutdown_calls.append((wait, cancel_futures))
+            _release.set()
+            return real_shutdown(self, wait=wait, cancel_futures=cancel_futures)
+
+        monkeypatch.setattr(compile_pool._DaemonSerialExecutor, "shutdown", tracked_shutdown)
+        with compile_pool.worker_device_bytes_override(256 << 20):
+            if raise_in_block:
+                with pytest.raises(RuntimeError, match="abort"):
+                    with compile_pool.CompilePool("cuda:0", workers=1) as pool:
+                        first = pool.submit(SimpleNamespace(), tmp_path / "first.bin")
+                        assert started.wait(timeout=5)
+                        second = pool.submit(SimpleNamespace(), tmp_path / "second.bin")
+                        raise RuntimeError("abort")
+            else:
+                with compile_pool.CompilePool("cuda:0", workers=1) as pool:
+                    first = pool.submit(SimpleNamespace(), tmp_path / "first.bin")
+                    assert started.wait(timeout=5)
+                    second = pool.submit(SimpleNamespace(), tmp_path / "second.bin")
+            assert pool.pool is None
+            assert first.done()
+            assert second.cancelled()
+        assert shutdown_calls == [(True, True)]
+        monkeypatch.setattr(compile_pool._DaemonSerialExecutor, "shutdown", real_shutdown)
+
+    # 3. Negative cases keep subprocess pools and the unchanged 8-arg _compile_forward call.
+    for workers, integrated, override in (
+        (2, True, 256 << 20),
+        (1, True, None),
+        (1, False, 256 << 20),
+    ):
+        subproc_creations.clear()
+        subproc_args.clear()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda dev, integrated=integrated: SimpleNamespace(is_integrated=integrated),
+        )
+        with compile_pool.worker_device_bytes_override(override):
+            with compile_pool.CompilePool("cuda:0", workers=workers) as pool:
+                pool.submit(SimpleNamespace(), tmp_path / f"subproc_{workers}_{integrated}.bin").result(timeout=10)
+                assert isinstance(pool.pool, FakeSubproc)
+            assert pool.pool is None
+        assert subproc_creations == [workers]
+        assert len(subproc_args) == 1
+        assert len(subproc_args[0][1]) == 8
+
+
+def test_daemon_serial_executor_abandonment_does_not_block_interpreter_exit():
+    import concurrent.futures.thread
+    import subprocess
+    import sys
+    import threading
+    from ignition.preparation import compile_pool
+
+    # Direct shutdown(wait=False, cancel_futures=True) returns immediately while a task is blocked.
+    started = threading.Event()
+    unblock = threading.Event()
+    executor = compile_pool._DaemonSerialExecutor(thread_name="test-abandon-direct")
+    try:
+        assert executor._thread.daemon is True
+        assert executor._thread not in concurrent.futures.thread._threads_queues
+
+        def blocked_task():
+            started.set()
+            unblock.wait(timeout=5)
+
+        first = executor.submit(blocked_task)
+        assert started.wait(timeout=5)
+        second = executor.submit(lambda: 42)
+        executor.shutdown(wait=False, cancel_futures=True)
+        assert second.cancelled()
+        assert not first.done()
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            executor.submit(lambda: 99)
+    finally:
+        unblock.set()
+        executor._thread.join(timeout=5)
+
+    # End-to-end interpreter exit test: abandoning a permanently blocked in-process compile via
+    # ExitStack.close() on a daemon closer thread (matching _CompilationHeartbeat.close_compiler)
+    # must let Python terminate immediately without blocking in ThreadPoolExecutor atexit.
+    script = """
+import concurrent.futures.thread
+from contextlib import ExitStack
+import threading
+from types import SimpleNamespace
+import torch
+from ignition.preparation import compile_pool
+
+compile_pool.runtime_patches.apply = lambda: None
+torch.cuda.get_device_properties = lambda dev: SimpleNamespace(is_integrated=True)
+
+started = threading.Event()
+never = threading.Event()
+
+def wedged_compile(*args):
+    started.set()
+    never.wait()
+
+compile_pool._compile_forward = wedged_compile
+
+stack = ExitStack()
+with compile_pool.worker_device_bytes_override(256 << 20):
+    pool = stack.enter_context(compile_pool.CompilePool("cuda:0", workers=1))
+    first = pool.submit_payload(b"a", "/tmp/wedged-a.bin")
+    assert started.wait(timeout=5)
+    second = pool.submit_payload(b"b", "/tmp/wedged-b.bin")
+    assert pool.pool._thread.daemon is True
+    assert pool.pool._thread not in concurrent.futures.thread._threads_queues
+
+closing_scope = stack.pop_all()
+closer = threading.Thread(target=closing_scope.close, daemon=True)
+closer.start()
+closer.join(timeout=0.1)
+assert closer.is_alive()
+assert second.cancelled()
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, f"stderr:\n{completed.stderr}"
+
+
+def test_compile_forward_in_process_cleanup_and_subprocess_isolation(monkeypatch, tmp_path):
+    import sys
+    import types
+    import weakref
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from torch._inductor.codecache import PyCodeCache
+    from ignition.preparation import aot, compile_pool, forward_metadata, host_memory
+
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
+
+    release_calls = []
+    empty_cache_calls = []
+    monkeypatch.setattr(host_memory, "release_unused", lambda *, generation=2: release_calls.append(generation))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+
+    class _TrackedObject:
+        pass
+
+    initial_threads = torch.get_num_threads()
+    target_threads = 1 if initial_threads != 1 else 2
+    initial_grad = torch.is_grad_enabled()
+    target_grad = not initial_grad
+
+    # Pre-seed existing Inductor/Triton cache entries that must survive in-process eviction.
+    pre_mod = types.ModuleType("_flare_test_preexisting_inductor_mod")
+    pre_triton_key = "__flare_test_preexisting_triton_key__"
+    pre_path = "/tmp/__flare_test_preexisting_mod__.py"
+    sys.modules[pre_mod.__name__] = pre_mod
+    CompiledTritonKernels._cache[pre_triton_key] = object()
+    PyCodeCache.modules.append(pre_mod)
+    PyCodeCache.modules_no_attr[pre_path] = pre_mod
+    PyCodeCache.linemaps[pre_path] = []
+
+    try:
+        # 1. Subprocess path (in_process=False, default): no release_unused, no empty_cache, no cache eviction.
+        sub_mod = types.ModuleType("_flare_test_subproc_inductor_mod")
+        sub_triton_key = "__flare_test_subproc_triton_key__"
+        sub_path = "/tmp/__flare_test_subproc_mod__.py"
+        monkeypatch.setattr(forward_metadata, "loads", lambda payload: _TrackedObject())
+
+        def subproc_aot_forward(forward, *, options=None):
+            sys.modules[sub_mod.__name__] = sub_mod
+            CompiledTritonKernels._cache[sub_triton_key] = object()
+            PyCodeCache.modules.append(sub_mod)
+            PyCodeCache.modules_no_attr[sub_path] = sub_mod
+            PyCodeCache.linemaps[sub_path] = []
+            return _TrackedObject()
+
+        monkeypatch.setattr(aot, "aot_forward", subproc_aot_forward)
+        monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+        try:
+            compile_pool._compile_forward(
+                b"payload", "cuda:0", {"compile_threads": 1}, str(tmp_path / "sub.bin"),
+                initial_threads, initial_grad,
+            )
+            assert release_calls == []
+            assert empty_cache_calls == []
+            assert sub_triton_key in CompiledTritonKernels._cache
+            assert sub_mod in PyCodeCache.modules
+            assert sub_path in PyCodeCache.modules_no_attr
+            assert sub_path in PyCodeCache.linemaps
+            assert sys.modules.get(sub_mod.__name__) is sub_mod
+        finally:
+            CompiledTritonKernels._cache.pop(sub_triton_key, None)
+            PyCodeCache.modules[:] = [m for m in PyCodeCache.modules if m is not sub_mod]
+            PyCodeCache.modules_no_attr.pop(sub_path, None)
+            PyCodeCache.linemaps.pop(sub_path, None)
+            sys.modules.pop(sub_mod.__name__, None)
+
+        # 2. In-process success path: restores state, drops refs, evicts new Inductor/Triton entries
+        #    while preserving pre-existing ones, calls release_unused(generation=0) and empty_cache().
+        holder = {}
+        inside_state = []
+        added_mod = types.ModuleType("_flare_test_inproc_inductor_mod")
+        added_triton_key = "__flare_test_inproc_triton_key__"
+        added_path = "/tmp/__flare_test_inproc_mod__.py"
+
+        def fake_loads(payload):
+            obj = _TrackedObject()
+            holder["loaded"] = weakref.ref(obj)
+            return obj
+
+        def fake_aot_forward(forward, *, options=None):
+            inside_state.append((torch.get_num_threads(), torch.is_grad_enabled()))
+            sys.modules[added_mod.__name__] = added_mod
+            CompiledTritonKernels._cache[added_triton_key] = object()
+            PyCodeCache.modules.append(added_mod)
+            PyCodeCache.modules_no_attr[added_path] = added_mod
+            PyCodeCache.linemaps[added_path] = []
+            art = _TrackedObject()
+            holder["artifact"] = weakref.ref(art)
+            return art
+
+        monkeypatch.setattr(forward_metadata, "loads", fake_loads)
+        monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
+        monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+
+        compile_pool._compile_forward(
+            b"payload", "cuda:0", {"compile_threads": 1}, str(tmp_path / "ok.bin"),
+            target_threads, target_grad, in_process=True,
+        )
+        assert inside_state == [(target_threads, target_grad)]
+        assert torch.get_num_threads() == initial_threads
+        assert torch.is_grad_enabled() is initial_grad
+        assert holder["loaded"]() is None
+        assert holder["artifact"]() is None
+        assert release_calls == [0]
+        assert len(empty_cache_calls) == 1
+        assert added_triton_key not in CompiledTritonKernels._cache
+        assert added_mod not in PyCodeCache.modules
+        assert added_path not in PyCodeCache.modules_no_attr
+        assert added_path not in PyCodeCache.linemaps
+        assert added_mod.__name__ not in sys.modules
+        assert pre_triton_key in CompiledTritonKernels._cache
+        assert pre_mod in PyCodeCache.modules
+        assert PyCodeCache.modules_no_attr.get(pre_path) is pre_mod
+        assert pre_path in PyCodeCache.linemaps
+        assert sys.modules.get(pre_mod.__name__) is pre_mod
+
+        # 3. In-process exception path: restores state, drops refs, evicts added caches, and a
+        #    sticky CUDA error inside empty_cache() must not mask the original compilation error.
+        holder.clear()
+        release_calls.clear()
+        empty_cache_calls.clear()
+        err_mod = types.ModuleType("_flare_test_inproc_err_mod")
+        err_triton_key = "__flare_test_inproc_err_triton_key__"
+        err_path = "/tmp/__flare_test_inproc_err_mod__.py"
+
+        def failing_aot_forward(forward, *, options=None):
+            sys.modules[err_mod.__name__] = err_mod
+            CompiledTritonKernels._cache[err_triton_key] = object()
+            PyCodeCache.modules.append(err_mod)
+            PyCodeCache.modules_no_attr[err_path] = err_mod
+            PyCodeCache.linemaps[err_path] = []
+            raise RuntimeError("compile failed")
+
+        def failing_empty_cache():
+            empty_cache_calls.append(1)
+            raise RuntimeError("sticky cuda error")
+
+        monkeypatch.setattr(aot, "aot_forward", failing_aot_forward)
+        monkeypatch.setattr(torch.cuda, "empty_cache", failing_empty_cache)
+        with pytest.raises(RuntimeError, match="compile failed"):
+            compile_pool._compile_forward(
+                b"payload", "cuda:0", {"compile_threads": 1}, str(tmp_path / "fail.bin"),
+                target_threads, target_grad, in_process=True,
+            )
+        assert torch.get_num_threads() == initial_threads
+        assert torch.is_grad_enabled() is initial_grad
+        assert holder["loaded"]() is None
+        assert release_calls == [0]
+        assert len(empty_cache_calls) == 1
+        assert err_triton_key not in CompiledTritonKernels._cache
+        assert err_mod not in PyCodeCache.modules
+        assert err_path not in PyCodeCache.modules_no_attr
+        assert err_path not in PyCodeCache.linemaps
+        assert err_mod.__name__ not in sys.modules
+        assert pre_triton_key in CompiledTritonKernels._cache
+        assert pre_mod in PyCodeCache.modules
+    finally:
+        CompiledTritonKernels._cache.pop(pre_triton_key, None)
+        PyCodeCache.modules[:] = [m for m in PyCodeCache.modules if m is not pre_mod]
+        PyCodeCache.modules_no_attr.pop(pre_path, None)
+        PyCodeCache.linemaps.pop(pre_path, None)
+        sys.modules.pop(pre_mod.__name__, None)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires explicit CUDA test opt-in",
+)
+def test_compile_pool_tight_integrated_in_process_cuda_roundtrip(tmp_path):
+    import concurrent.futures.thread
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from torch._inductor.codecache import PyCodeCache
+    from ignition.preparation import compile_pool
+
+    if not torch.cuda.is_available() or not torch.cuda.get_device_properties(0).is_integrated:
+        pytest.skip("requires an integrated CUDA GPU")
+
+    device = torch.device("cuda:0")
+    x = torch.arange(16, dtype=torch.float32, device=device)
+    y = torch.arange(16, dtype=torch.float32, device=device) * 0.5 + 1.0
+    out = torch.full((16,), float("nan"), dtype=torch.float32, device=device)
+    forward = _SimpleInProcessCudaForward(x, y, out)
+    x2 = torch.arange(32, dtype=torch.float32, device=device)
+    y2 = torch.arange(32, dtype=torch.float32, device=device) * 0.25 - 2.0
+    out2 = torch.full((32,), float("nan"), dtype=torch.float32, device=device)
+    forward2 = _SimpleInProcessCudaForward(x2, y2, out2)
+    artifact_path = tmp_path / "tight_integrated_1.aot"
+    artifact_path2 = tmp_path / "tight_integrated_2.aot"
+    initial_threads = torch.get_num_threads()
+    initial_grad = torch.is_grad_enabled()
+    prior_triton_keys = set(CompiledTritonKernels._cache)
+    prior_module_ids = {id(mod) for mod in PyCodeCache.modules}
+    prior_no_attr_keys = set(PyCodeCache.modules_no_attr)
+
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        with compile_pool.CompilePool(device, workers=1, options={"max_autotune": False}) as pool:
+            f1 = pool.submit(forward, artifact_path)
+            assert isinstance(pool.pool, compile_pool._DaemonSerialExecutor)
+            assert pool.pool._thread.daemon is True
+            assert pool.pool._thread not in concurrent.futures.thread._threads_queues
+            f1.result()
+            f2 = pool.submit(forward2, artifact_path2)
+            assert isinstance(pool.pool, compile_pool._DaemonSerialExecutor)
+            f2.result()
+        assert pool.pool is None
+
+    assert artifact_path.is_file()
+    assert artifact_path2.is_file()
+    assert torch.get_num_threads() == initial_threads
+    assert torch.is_grad_enabled() is initial_grad
+    # In-process compilation must not retain generated Inductor/Triton cache entries after pool exit.
+    assert set(CompiledTritonKernels._cache) == prior_triton_keys
+    assert {id(mod) for mod in PyCodeCache.modules} == prior_module_ids
+    assert set(PyCodeCache.modules_no_attr) == prior_no_attr_keys
+
+    for path, fwd, expected, target_out in (
+        (artifact_path, forward, x * 2.0 + y, out),
+        (artifact_path2, forward2, x2 * 2.0 + y2, out2),
+    ):
+        target_out.fill_(float("nan"))
+        with path.open("rb") as file:
+            compiled = torch.compiler.load_compiled_function(file)
+        compiled(fwd)
+        torch.cuda.synchronize()
+        assert torch.equal(target_out, expected)
+
+
+def test_staged_compiler_resources_scale_for_integrated_and_discrete_hosts(monkeypatch):
+    from ignition.preparation import compile_pool
+
+    # 128 GiB GB10 with 72 GiB free: complete forwards get 1 worker (34 GiB), stages get 8 (6 GiB).
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=72, total_gib=121, cpu_limit=20, os_name="posix",
+    )
+    res_full = compile_pool.compiler_resources("cuda:0")
+    assert (res_full.worker_bytes, res_full.staged_worker_bytes, res_full.min_worker_bytes) == (
+        34 << 30, 6 << 30, 4 << 30,
+    )
+    assert compile_pool.allocate_workers([res_full], [16], ["gb10"]) == [1]
+    assert compile_pool.allocate_workers([res_full.for_staged()], [16], ["gb10"]) == [8]
+    assert compile_pool.compiler_resources("cuda:0", staged=True).worker_bytes == 6 << 30
+    assert compile_pool.CompilePool("cuda:0").workers == 1
+    assert compile_pool.CompilePool("cuda:0", staged=True).workers == 8
+
+    # Tight unified-memory GB10 with 20 GiB free: complete forwards get 1 worker, stages get 2.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=20, total_gib=121, cpu_limit=20, os_name="posix",
+    )
+    res_tight = compile_pool.compiler_resources("cuda:0")
+    assert compile_pool.allocate_workers([res_tight], [16], ["gb10"]) == [1]
+    assert compile_pool.allocate_workers([res_tight.for_staged()], [16], ["gb10"]) == [2]
+
+    # worker_device_bytes_override also applies to staged_worker_bytes on integrated GPUs.
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        res_override = compile_pool.compiler_resources("cuda:0")
+    assert res_override.staged_worker_bytes == (4 << 30) + (256 << 20)
+
+    # 64 GiB host RAM + discrete GPU: complete forwards get 1 worker (32 GiB), stages get 8 (4 GiB).
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=64, free_gib=24, total_gib=24, cpu_limit=16, os_name="posix",
+    )
+    res_disc = compile_pool.compiler_resources("cuda:0")
+    assert (res_disc.worker_bytes, res_disc.staged_worker_bytes, res_disc.min_worker_bytes) == (
+        32 << 30, 4 << 30, 2 << 30,
+    )
+    assert compile_pool.allocate_workers([res_disc], [16], ["workstation"]) == [1]
+    assert compile_pool.allocate_workers([res_disc.for_staged()], [16], ["workstation"]) == [8]
+
+    # Small <= 16 GiB integrated SoC keeps its 2 GiB budget unchanged.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=6, total_gib=8, cpu_limit=6, os_name="posix",
+    )
+    res_small = compile_pool.compiler_resources("cuda:0", headroom_bytes=128 << 20)
+    assert res_small.staged_worker_bytes == 2 << 30
+    assert res_small.for_staged() is res_small
+
+    # Default/omitted staged_worker_bytes and 7th positional per_gpu_capacities preserve backward compatibility.
+    legacy = compile_pool.CompilerResources(8, 72 << 30, 8, 34 << 30, 8 << 30)
+    assert legacy.for_staged() is legacy
+    legacy_caps = compile_pool.CompilerResources(8, 72 << 30, 8, 32 << 30, 8 << 30, 2 << 30, (8,))
+    assert legacy_caps.per_gpu_capacities == (8,)
+    assert legacy_caps.staged_worker_bytes is None
+    with pytest.raises(ValueError, match="staged_worker_bytes"):
+        compile_pool.CompilerResources(1, 64 << 30, 1, 32 << 30, 8 << 30, 2 << 30, staged_worker_bytes=0)
+
+
+def test_plan_single_rank_batches_splits_only_when_stages_admit_more_workers(monkeypatch):
+    from ignition.preparation import compile_pool
+
+    stage_units = [SimpleNamespace(kind="stage", item_key=f"s{i}") for i in range(6)]
+    fwd_units = [SimpleNamespace(kind="forward", item_key=f"f{i}") for i in range(2)]
+
+    # Empty missing list short-circuits cleanly without constructing a 0-worker batch.
+    assert compile_pool.CompilePool.plan_single_rank_batches("cuda:0", []) == []
+
+    # 72 GiB GB10: stages admit min(8, 6) = 6 workers, forwards admit 1 -> two sequential batches.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=72, total_gib=121, cpu_limit=20, os_name="posix",
+    )
+    batches = compile_pool.CompilePool.plan_single_rank_batches("cuda:0", stage_units + fwd_units)
+    assert [(len(u), w, caps) for u, w, caps in batches] == [(6, 6, None), (2, 1, None)]
+
+    # Staged-only respects job count (3 stages -> 3 workers, not 8).
+    batches_stage_only = compile_pool.CompilePool.plan_single_rank_batches("cuda:0", stage_units[:3])
+    assert [(len(u), w, caps) for u, w, caps in batches_stage_only] == [(3, 3, None)]
+
+    # Forward-only stays in one conservative batch.
+    batches_fwd_only = compile_pool.CompilePool.plan_single_rank_batches("cuda:0", fwd_units)
+    assert [(len(u), w, caps) for u, w, caps in batches_fwd_only] == [(2, 1, None)]
+
+    # Abundant host RAM (512 GiB discrete) where both admit 8 workers -> one combined batch.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=512, free_gib=24, total_gib=24, cpu_limit=16, os_name="posix",
+    )
+    batches_combined = compile_pool.CompilePool.plan_single_rank_batches("cuda:0", stage_units + fwd_units)
+    assert [(len(u), w, caps) for u, w, caps in batches_combined] == [(8, 8, None)]
+
+
+def test_prepare_ranks_splits_mixed_stage_and_forward_batches_sequentially(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from pathlib import Path
+    import torch.distributed as dist
+    from ignition.preparation import aot, compile_pool, inductor_tuning
+
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root = tmp_path / "fwd"
+    cache._forwards_root = tmp_path
+    cache.root.mkdir(parents=True)
+    cache.device = torch.device("cpu")
+    cache.headroom_bytes = 0
+    cache.options = {}
+    cache.compile_workers = None
+    cache.lock_gpu_clocks = False
+    coordinator = SimpleNamespace(group=object(), ranks=(0,), hosts=("gb10",), spans_hosts=True, barrier=lambda *a: None)
+
+    stage_template = aot.CompiledStage(
+        key="layer0",
+        forward=SimpleNamespace(name="stage_fwd"),
+        example_args=(),
+    )
+    stage_template2 = aot.CompiledStage(
+        key="layer1",
+        forward=SimpleNamespace(name="stage_fwd2"),
+        example_args=(),
+    )
+    staged_fn = SimpleNamespace(compiled_stages=lambda: (stage_template, stage_template2))
+    plain_fn = SimpleNamespace(name="plain_fwd")
+
+    pool_events = []
+    active_pools = 0
+
+    class RecordingPool:
+        def __init__(self, device, *, options=None, workers=1, **kwargs):
+            self.workers = workers
+            self.submitted = []
+
+        def __enter__(self):
+            nonlocal active_pools
+            assert active_pools == 0, "stage and forward CompilePools must not overlap"
+            active_pools += 1
+            pool_events.append(("enter", self.workers))
+            return self
+
+        def __exit__(self, *args):
+            nonlocal active_pools
+            active_pools -= 1
+            pool_events.append(("exit", self.workers, list(self.submitted)))
+
+        def submit(self, forward, path, **kwargs):
+            self.submitted.append(Path(path).name)
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"compiled")
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
+    monkeypatch.setattr(dist, "barrier", lambda group=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(aot, "release_unused", lambda **kwargs: None)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda path: nullcontext())
+    shared_calls = []
+    monkeypatch.setattr(aot, "_share_artifacts", lambda owned, *args, **kwargs: shared_calls.append(owned))
+    class FakeSelections:
+        def __init__(self, *a, **kw): pass
+        def register(self, bound): pass
+        def release(self, bound): pass
+        def warm_composite(self, *a, **kw): return set()
+        def warm(self, *a, **kw): return False
+        def execution_identity(self, bound): return "exec"
+        def _check(self, failure):
+            if failure is not None:
+                raise RuntimeError(failure)
+        def _gather(self, value): return [value]
+        def broadcast_selections(self, *a, **kw): pass
+        def freeze(self, bound): return bound
+        def save(self, bound, path): pass
+        def publish(self, *a, **kw): pass
+        def _save_stage_selection(self, *a, **kw): pass
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
+    monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, templates, **kw: 0)
+    monkeypatch.setattr(aot, "CompiledCompositeForward", lambda **kw: SimpleNamespace(prepare_capture=lambda: 0, **kw))
+    monkeypatch.setattr(compile_pool, "CompilePool", RecordingPool)
+    monkeypatch.setattr(
+        compile_pool,
+        "compiler_resources",
+        lambda *args, **kwargs: compile_pool.CompilerResources(
+            8, 72 << 30, 8, 34 << 30, 8 << 30, 4 << 30, staged_worker_bytes=6 << 30,
+        ),
+    )
+    monkeypatch.setattr(cache, "_restore", lambda fwd, *, name, signature, **kw: (None, cache.root / f"{name}.bin"))
+    monkeypatch.setattr(cache, "_restore_stage", lambda entries, path, **kw: (None, path))
+    monkeypatch.setattr(cache, "_stage_path", lambda st: cache.root / f"{st.key}.bin")
+    monkeypatch.setattr(cache, "_path", lambda fwd, *, name, signature: cache.root / f"{name}.bin")
+    monkeypatch.setattr(cache, "_allocation_sizes", lambda path: (64,))
+    monkeypatch.setattr(
+        cache, "_load", lambda fwd, path, **kw: aot.BoundForward(SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=SimpleNamespace(_cuda_allocation_sizes=(64,), _tuning_frozen=True)), save_compiled_function=lambda p: Path(p).write_bytes(b"saved")), fwd, False),
+    )
+    monkeypatch.setattr(
+        cache, "_load_stage", lambda entries, path, **kw: aot.BoundForward(SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=SimpleNamespace(_cuda_allocation_sizes=(64,), _tuning_frozen=True)), save_compiled_function=lambda p: Path(p).write_bytes(b"saved")), entries[0].forward, False, takes_args=True),
+    )
+    monkeypatch.setattr(cache, "_warm", lambda bound, path, **kw: SimpleNamespace(cache_hit=False, capture_allocation_sizes=(64,), execution_identity="exec"))
+    monkeypatch.setattr(cache, "_warm_staged_single", lambda name, *args, **kw: SimpleNamespace(name=name))
+
+    result = cache._prepare_ranks(
+        {"staged_graph": staged_fn, "plain_graph": plain_fn},
+        {"staged_graph": ("decode", 1, 1), "plain_graph": ("prefill", 1, 1)},
+        coordinator,
+        progress=None,
+        materialize=None,
+        warmup=nullcontext,
+        before_run=None,
+        stream=True,
+    )
+    assert set(result.keys()) == {"staged_graph", "plain_graph"}
+    assert pool_events == [
+        ("enter", 2),
+        ("exit", 2, ["layer0.bin", "layer1.bin"]),
+        ("enter", 1),
+        ("exit", 1, ["plain_graph.shared.bin"]),
+    ]
+    assert shared_calls[0] == [["fwd/layer0.bin", "fwd/layer1.bin", "fwd/plain_graph.shared.bin"]]
+
+
+
+def test_prepare_many_delegates_to_plan_single_rank_batches_sequentially(monkeypatch, tmp_path):
+    """Verify ForwardCache._prepare_many runs split stage and complete-forward pools sequentially."""
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ignition.preparation import aot, inductor_tuning
+
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=72, total_gib=121, cpu_limit=20, os_name="posix",
+    )
+    events = []
+    active = []
+
+    class RecordingPool(compile_pool.CompilePool):
+        def __init__(
+            self, device, *, headroom_bytes=0, options=None, compile_workers=None,
+            workers=None, jobs=None, compile_threads=None, per_gpu_capacities=None,
+        ):
+            self.device = device
+            self.workers = workers
+            self.jobs = jobs
+            self.compile_threads = compile_threads
+            self.options = options
+
+        def __enter__(self):
+            assert not active, f"overlapping single-rank pools: active={active}"
+            active.append(self.workers)
+            events.append(("enter", self.workers))
+            return self
+
+        def __exit__(self, *args):
+            active.pop()
+            events.append(("exit", self.workers))
+
+        def submit(self, payload, path, *, example_args=None, isolate_outputs=False):
+            events.append(("submit", self.workers, Path(path).name))
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"compiled")
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    class FakeSelections:
+        def __init__(self, *a, **kw): pass
+        def register(self, bound): pass
+        def release(self, bound): pass
+        def warm_composite(self, *a, **kw): return set()
+        def warm(self, *a, **kw): return False
+        def execution_identity(self, bound): return "exec"
+        def freeze(self, bound): return bound
+        def save(self, bound, path): pass
+        def publish(self, *a, **kw): pass
+        def _save_stage_selection(self, *a, **kw): pass
+
+    monkeypatch.setattr(compile_pool, "CompilePool", RecordingPool)
+    monkeypatch.setattr(aot, "release_unused", lambda **kw: None)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda path: nullcontext())
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
+    monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, templates, **kw: 0)
+    monkeypatch.setattr(aot, "CompiledCompositeForward", lambda **kw: SimpleNamespace(prepare_capture=lambda: 0, **kw))
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root = tmp_path / "fwd"
+    cache._forwards_root = tmp_path
+    cache.root.mkdir(parents=True)
+    cache.device = torch.device("cuda:0")
+    cache.headroom_bytes = 0
+    cache.options = aot.MappingProxyType({})
+    cache.compile_workers = None
+    cache.lock_gpu_clocks = False
+    monkeypatch.setattr(cache, "_restore", lambda fwd, *, name, signature, **kw: (None, cache.root / f"{name}.bin"))
+    monkeypatch.setattr(cache, "_restore_stage", lambda entries, path, **kw: (None, path))
+    monkeypatch.setattr(cache, "_stage_path", lambda st: cache.root / f"{st.key}.bin")
+    monkeypatch.setattr(cache, "_path", lambda fwd, *, name, signature: cache.root / f"{name}.bin")
+    monkeypatch.setattr(cache, "_allocation_sizes", lambda path: (64,))
+    monkeypatch.setattr(cache, "_warm", lambda bound, path, **kw: bound)
+    monkeypatch.setattr(cache, "_load_stage", lambda st, path, **kw: SimpleNamespace(path=path, capture_allocation_sizes=(64,), artifact=None, backend=SimpleNamespace(_tuning_frozen=True), execution_identity="exec", prepare_capture=lambda: 0))
+    monkeypatch.setattr(cache, "_load", lambda fwd, path, **kw: SimpleNamespace(path=path, capture_allocation_sizes=(64,), artifact=None, backend=SimpleNamespace(_tuning_frozen=True), execution_identity="exec", prepare_capture=lambda: 0))
+
+    stages = tuple(
+        aot.CompiledStage(key=f"s{i}", forward=SimpleNamespace(name=f"stage_{i}"), example_args=())
+        for i in range(6)
+    )
+    functions = {"staged": SimpleNamespace(compiled_stages=lambda: stages), "plain": SimpleNamespace(name="plain_fwd")}
+    selected = cache._prepare_many(
+        functions, {name: name for name in functions},
+        progress=lambda *_: None, coordinator=None, materialize=lambda: None, warmup=nullcontext, before_run=None,
+    )
+    assert set(selected) == {"staged", "plain"}
+    assert [e for e in events if e[0] in ("enter", "exit")] == [
+        ("enter", 6), ("exit", 6),
+        ("enter", 1), ("exit", 1),
+    ]
+    assert [e[2] for e in events if e[0] == "submit"] == [*(f"s{i}.bin" for i in range(6)), "plain.bin"]
+
+
+def test_prepare_many_preserves_one_shot_compile_gpus_iterator_through_pool_dispatch(monkeypatch, tmp_path):
+    """A one-shot compile_gpus iterator selecting GPU 1 must still dispatch to GPU 1 after planning."""
+    from concurrent.futures import Future
+    from contextlib import nullcontext
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ignition.preparation import aot, compile_pool, host_memory, inductor_tuning
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "8,9")
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: _gpu_props(
+            uuid=f"0000000{dev.index if isinstance(dev, torch.device) else int(dev)}",
+        ),
+    )
+    # Target GPU 0 has 0 GiB free; helper GPU 1 has 90 GiB free.
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda dev: (0, 96 << 30) if (dev.index if isinstance(dev, torch.device) else int(dev)) == 0 else (90 << 30, 96 << 30),
+    )
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 512 << 30)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or 16)
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", 16)
+    monkeypatch.setattr(aot, "release_unused", lambda **kw: None)
+    monkeypatch.setattr(aot, "_guard_code_cache", lambda path: nullcontext())
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+
+    dispatched_helper_plans = []
+
+    class InspectingPool(compile_pool.CompilePool):
+        def __enter__(self):
+            dispatched_helper_plans.append(self._helper_plan)
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def submit(self, payload, path, *, example_args=None, isolate_outputs=False):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_bytes(b"compiled")
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    class FakeSelections:
+        def __init__(self, *a, **kw): pass
+        def register(self, bound): pass
+        def release(self, bound): pass
+        def warm(self, *a, **kw): return False
+        def execution_identity(self, bound): return "exec"
+        def freeze(self, bound): return bound
+        def save(self, bound, path): pass
+
+    monkeypatch.setattr(compile_pool, "CompilePool", InspectingPool)
+    monkeypatch.setattr(inductor_tuning, "InductorSelections", FakeSelections)
+
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root = tmp_path / "fwd"
+    cache._forwards_root = tmp_path
+    cache.root.mkdir(parents=True)
+    cache.device = torch.device("cuda:0")
+    cache.headroom_bytes = 0
+    cache.options = aot.MappingProxyType({})
+    cache.compile_workers = None
+    cache.compile_gpus = iter([1])
+    cache.lock_gpu_clocks = False
+    monkeypatch.setattr(cache, "_restore", lambda fwd, *, name, signature, **kw: (None, cache.root / f"{name}.bin"))
+    monkeypatch.setattr(cache, "_path", lambda fwd, *, name, signature: cache.root / f"{name}.bin")
+    monkeypatch.setattr(cache, "_allocation_sizes", lambda path: (64,))
+    monkeypatch.setattr(cache, "_warm", lambda bound, path, **kw: bound)
+    monkeypatch.setattr(
+        cache,
+        "_load",
+        lambda fwd, path, **kw: SimpleNamespace(
+            path=path,
+            capture_allocation_sizes=(64,),
+            artifact=None,
+            backend=SimpleNamespace(_tuning_frozen=True),
+            execution_identity="exec",
+            prepare_capture=lambda: 0,
+        ),
+    )
+
+    selected = cache._prepare_many(
+        {"plain": SimpleNamespace(name="plain_fwd")},
+        {"plain": "plain"},
+        progress=lambda *_: None,
+        coordinator=None,
+        materialize=lambda: None,
+        warmup=nullcontext,
+        before_run=None,
+    )
+    assert set(selected) == {"plain"}
+    assert len(dispatched_helper_plans) == 1
+    assert dispatched_helper_plans[0] is not None
+    assert [(spec.visible_ordinal, spec.env_entry, count) for spec, count in dispatched_helper_plans[0]] == [
+        (1, "9", 1),
+    ]

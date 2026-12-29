@@ -60,8 +60,9 @@ tensor shapes/strides/numeric roles, compiler parameter signatures, frontend
 metadata, checkpoint embedding ranges, generated tokenizer/template assets, and
 resource owners, refusing export if any input is incomplete. Heliopause owns
 CUPTI callbacks, graph introspection, pointer reachability, D2H transfers,
-graph/core serialization, asset materialization, cubin debug stripping and
-kernel pruning, hashing, compression, signing, conversion, rank payload
+graph/core serialization, asset materialization, cubin debug stripping,
+kernel pruning, stateless module deduplication, and offline fat-cubin linking
+([core format](core-format-design.md)), hashing, compression, signing, conversion, rank payload
 channels, and publication. Ordinary export retains each captured CUDA template,
 an instantiated executable, and its external pool and kernel owners until
 native CUDA work drains (retaining them on failed drain). The Python executable
@@ -116,8 +117,12 @@ globals, and non-numeric integer/byte storage, retain conservative address
 scanning.
 
 Temporary preparation PyTorch pools release free segments before forward
-compilation. Within preparation pools (including retired pools with surviving
-tensors), address candidates must fall within requested sizes; inactive blocks
+compilation, and `CoreStorage.trim_unused()` rotates the active preparation
+pool outside capture and nested pool scopes whenever wholly-inactive segments
+are cached so `empty_cache()` unmaps their VMM granules while keeping live
+segments in retired pools tracked. Within preparation pools (including retired
+pools with surviving tensors), address candidates must fall within requested
+sizes; inactive blocks
 and allocator rounding padding are cleared and excluded from payload reads and
 address scanning. Before export reachability scanning, Ignition marks
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
@@ -253,10 +258,18 @@ and validates target `PreparationManifest` compatibility against the source
 deployment. `ignition rebuild CORE [options]` (`ignition/cli/rebuild.py`)
 hydrates baseline preparation parameters from the authenticated
 `PreparationManifest`, overlays explicit CLI serving-profile overrides, invokes
-`Recipe.rebuild(importer, plan, ...)` on a single host without reading the
-source checkpoint, preserves the source core's recorded license, and exports a
-signed runtime core. Multi-host core rebuild (`--ranks > 1`) and per-recipe
-`Recipe.rebuild` callbacks in external recipe packages are not yet implemented.
+`Recipe.rebuild(importer, plan, ...)` on a single host or across multi-host
+tensor-parallel ranks (`--ranks > 1`, streaming each peer's verified allocation
+spans and frontend assets from rank zero through `FabricSource(...,
+server_factory=PreparedSourceServer)` and `RemotePreparedWeightImporter` in
+`ignition/preparation/prepared_source.py`)
+without reading the source checkpoint, preserves the source core's recorded
+license, and exports a signed runtime core (including unified multi-TP LCM
+assembly via `--tp N[,N...]` and cached weight-hash reuse via `--reuse-weights`
+on single-deployment rebuilds). LCM atom assembly preserves each rank's
+`PreparedWeightCatalog` across plain and strided initializer rewriting so
+unified multi-TP cores remain valid rebuild inputs. Per-recipe
+`Recipe.rebuild` callbacks live in external recipe packages.
 `flare inspect` exposes `preparation` / `rebuild` (from the verified selected
 deployment or bounded `--unverified` primary metadata) and per-rank
 `rebuild_weights` (`version`, `tensors`, `unavailable`; `--all` includes full
@@ -729,6 +742,66 @@ alignment padding exclude no pages, and execution rows never alias KV. For
 runtime eviction, retention, and host-tier restores, see
 [GPU prefix cache](gpu-prefix-cache.md) and
 [prefix-cache offload](prefix-cache-offload.md).
+
+**Live VMM KV cache resizing.** On single-host discrete-GPU loads, cache placement
+subdivides every device KV chunk that has no `STATE_ROWS` alias into
+alignment-sized VMM segments, at most 64 per KV plane, so a shrink can unmap
+upper pages without unmapping the pages below them. Only each plane's bytes
+below `device_pages` are subdivided: host-tier pages and the upper range of
+`Sizing.pin_in_device` planes are never unmapped, so they stay whole and do
+not count toward the segment size. Segment boundaries fall on multiples of
+one page stride shared by every KV plane: the smallest page count that spans
+a whole number of alignment granules on every plane and covers the device
+page range in at most 64 strides. A resize at a stride boundary therefore
+cuts no segment on any plane. When no stride shorter than the device
+page range exists, each chunk is cut independently into at most 64
+alignment-rounded segments. Every segment costs its own VMM handle;
+when the estimated handle total, fixed allocations included, reaches the Linux
+handle limit, placement halves the segment count until it fits and otherwise
+keeps the layout unsplit. Multi-host clusters and integrated GPUs keep the
+unsplit layout. Each local rank's VMM controller derives a resize plan from
+its cache layout (`BalloonPlan` in `helios/src/runtime_core/sleep.rs`) so
+[`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
+can unmap and remap device KV backing while generation continues. A device
+KV chunk wholly below `device_pages` can be unmapped when its physical
+allocation has exactly one KV-plane mapping covering the whole allocation, plus
+at most one `STATE_ROWS` alias that starts inside the snapshot rows, and every
+snapshot row that alias overlaps publishes a KV page range intersecting the
+chunk's pages. Chunks with other aliases, aliases into execution rows, or
+aliases covering a snapshot row backed only by KV alignment padding (whose
+empty page range the scheduler would never withhold) stay mapped. If such a
+chunk covers page `0`, it raises the lowest page at which the unmapped range
+(the hole) may start. Otherwise it caps the resizable range, keeping every
+device page above it mapped.
+`Sizing.pin_in_device` chunks in the host page range and chunks straddling
+`device_pages` also stay mapped. The hole always starts at or above the chunk
+holding page `0`, which captured graphs use as the padded page-table target,
+and at or above one full chunk granule, and every local rank rounds the hole
+start up to a boundary that splits no chunk on any rank. Shrinking pauses
+persistent workers and async-transfer channels, synchronizes every rank's
+context, and unmaps every alias of each chunk in the hole so the driver frees
+its physical allocation. Growing creates one physical allocation per chunk,
+maps it behind every alias at offset zero, grants device and peer access, and
+zeroes it through the KV mapping; a grow that runs out of device memory
+unmaps every staged alias and leaves the pool unchanged, and any other CUDA
+failure poisons the controller. When the minimum capacity equals the startup
+page count, no chunk can be unmapped. Such layouts, integrated GPUs, and
+multi-host clusters report `supported: false` for `GET /v1/cache/capacity`
+and reject live resizing. The scheduler withholds the hole's pages and every
+snapshot whose page range intersects the hole
+([scheduling runtime](scheduling-runtime-design.md#live-vmm-kv-cache-resizing)),
+so no captured graph addresses unmapped backing. Resizing preserves captured
+graphs, virtual reservations, the core, and the manifest. Sleep and wake leave
+chunks released by a shrink unmapped.
+
+CPU unit and integration tests cover VMM planning, shrink, grow, and rollback.
+The [Layer 3 lifecycle checks](../verification/helios-lifecycle/README.md#page-partition-during-live-kv-cache-resizing)
+include 11 Rust mutations for resize guards. The TLA+ page-partition models
+assume a fully mapped pool and do not cover the hole left by a shrink.
+[Open hardware qualification](TODO.txt) includes resizing exported cores under
+continuous decode and checking post-grow output parity on one GPU and on a
+single host with two or more tensor-parallel ranks. Multi-host resizing
+remains unsupported and requires end-to-end qualification on a RoCE cluster.
 
 **Loader I/O and cooperative grid clamping.** Loaded physical row and page
 counts write to `memory_capacity`, and the runtime sequence limit is the

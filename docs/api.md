@@ -27,6 +27,7 @@ Clients execute tools and return results in subsequent turns.
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
+| `POST /v1/audio/transcriptions` / `POST /v1/audio/translations` | Multipart WAV `file` (bounded to `audio_input.max_samples`), optional `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `temperature`, `stream` | JSON, plain text, `verbose_json`, or SSE `transcript.text.delta` / `transcript.text.done` events |
 | `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
 | `flare.prefill.v1.PrefillService` (HTTP/2 gRPC on the same port) | Disaggregated prefill scope verification (`GetPrefillScope`) and token-level zero-decode handoff (`PrefillHandoff`) | Internal Decode-to-Prefill handoff over centralized Selene (see [disaggregated-serving.md](disaggregated-serving.md)) |
 
@@ -78,7 +79,7 @@ admission rules, counts every request that reaches it toward
   slashes supported on `{model}`; unknown names return HTTP 404
   `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
   LiteLLM-compatible `mode` (`chat`, `image_generation`, `video_generation`,
-  `audio_speech`, `embedding`, or `rerank`),
+  `audio_speech`, `audio_transcription`, `embedding`, or `rerank`),
   `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
   image size metadata derived from `CoreCapabilities`. The `flare` sub-object
   exposes `vocab_size`, `max_concurrency`, `core_parameters`,
@@ -94,7 +95,9 @@ admission rules, counts every request that reaches it toward
   "verbose": bool?}` bounded to `64 KiB` and a `15 s` body-read timeout
   (`400` malformed, `404` unknown, `408` timeout, `413` oversized, `415`
   unsupported media type), reporting contract-derived capabilities
-  (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`, `audio_speech`, `embedding`, `rerank`),
+  (`completion`, `vision`, `tools`, `thinking`, `image_generation`,
+  `video_generation`, `audio_speech`, `audio_transcription`,
+  `audio_translation`, `embedding`, `rerank`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -203,10 +206,12 @@ independently and observe the server shutdown signal.
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 bounded to `max_body_bytes` (default `32 MiB`) encoded and decoded, with a 60 s
 body-read timeout (`helios/src/server/http.rs`). Audio routes
-(`POST /v1/audio/speech` and `POST /v1/audio/voices` multipart uploads) enforce
+(`POST /v1/audio/speech`, `POST /v1/audio/voices`, `POST /v1/audio/transcriptions`,
+and `POST /v1/audio/translations`) enforce
 the same 60 s body-read deadline (`helios/src/server/audio.rs`). Control routes
-(`/v1/sleep`, `/v1/wake_up`, `/v1/cache/reset`, and `/api/show`) bound request
-bodies to `64 KiB` and a `15 s` read timeout. OpenAI/Responses errors use
+(`/v1/sleep`, `/v1/wake_up`, `/v1/cache/capacity`, `/v1/cache/reset`, and
+`/api/show`) bound request bodies to `64 KiB` and a `15 s` read timeout.
+OpenAI/Responses errors use
 `{"error": {"type", "message", "param": null, "code"}}`; Messages uses
 `{"type": "error", "error": {"type", "message"}}`. Submitted requests return
 `x-request-id`. Status codes: `400` `invalid_request_error` (typed
@@ -326,13 +331,48 @@ offload, and async-transfer series. Key invariants:
   matches. Subtract the latter from `_count` to count longer matches.
 
   Other admission metrics include
+  `flare_host_cache_lookup_tokens_total` (uncached prompt tokens above each
+  admission's resident GPU prefix offered to host prefix store lookups, paired
+  with `flare_host_cache_reused_tokens_total`),
+  `flare_active_requests` (live physical model slots; decrements when the
+  scheduler retires the slot on generation
+  completion, before `flare_http_inflight_requests` releases its ingress
+  permit when the HTTP delivery stream finishes or drops),
   `flare_pending_requests` (waiting for first admission),
   `flare_parked_requests` (live RAII count of requests waiting for readmission
   after preemption, reasoning budget cut, speculative-grammar transition, TML
   frame guard transition, or failed/retried host restore;
   `flare_swapped_requests` is its KV-page preemption subset, so do not sum
   `parked + swapped`), and `flare_admission_rejections_total{reason}`
-  (`http_slots`, `generation_capacity`, `request_queue`).
+  (`http_slots`, `generation_capacity`, `request_queue`). `/metrics` is the
+  canonical live telemetry surface (engine stdout logs startup lines only and
+  does not print periodic stats lines).
+- **Prompt accounting.** `flare_prompt_tokens_cached_total` adds GPU reuse at
+  admission (`flare_cache_reused_tokens_total`) and host reuse on successful
+  restore (`flare_host_cache_reused_tokens_total`). These counts are disjoint
+  within each admission, and every readmission counts separately.
+  `flare_prompt_tokens_total` adds this cached total to
+  `flare_prefill_tokens_total`, which accrues as prefill steps finish, including
+  scored prefill. The ratio `delta(flare_prompt_tokens_cached_total) /
+  delta(flare_prompt_tokens_total)` measures the cached share of tokens counted
+  in a scrape window. Cancellation before prefill can leave reuse without any
+  corresponding prefill, and reuse and prefill can fall in different windows.
+  For the admission lookup reuse ratio, divide `delta(flare_prompt_tokens_cached_total)`
+  by `delta(flare_cache_lookup_tokens_total)`; this denominator excludes
+  `prompt_logprobs` requests. For successfully completed requests, use
+  `flare_request_prompt_tokens_sum` for total prompt tokens and
+  `flare_request_prefill_computed_tokens_sum` for prompt tokens not supplied
+  by prefix reuse at first admission.
+- **Generation accounting.** `flare_generated_tokens_total` counts tokens
+  committed by model steps, already clipped at EOS on the GPU, plus host-forced
+  reasoning-close tokens. `flare_emitted_tokens_total` equals
+  `flare_request_generated_tokens_sum`, the sum of `usage.completion_tokens`
+  across completed text generations. It excludes in-flight, cancelled
+  (including choices whose worker is cancelled by `parallel_tool_calls: false`
+  even when the HTTP response succeeds with `usage.completion_tokens`), and
+  failed requests. When a string stop, token stop, or TMLv0 frame guard cuts a
+  burst on the host, only the generated counter includes the discarded tail.
+  Usage can include EOS and matched stop tokens withheld from visible text.
 - **Terminal counters.** Every request increments at most one of
   `flare_requests_completed_total`, `flare_requests_cancelled_total`, or
   `flare_requests_failed_total`.
@@ -370,11 +410,40 @@ offload, and async-transfer series. Key invariants:
 - **First-response window (`first_response`).** `median_seconds` (null when
   empty), `samples`, `window_seconds` (60 s), `capacity` (4,096), `truncated`
   (HTTP admission to first offered answer or reasoning text).
-- **Configured draft length (Prometheus text only).** `flare_speculative_draft_tokens`
-  reports the maximum proposal depth of the selected speculative graphs before
-  any requests run, or zero with speculation disabled. The `depth` series of
-  `flare_speculative_drafts_total` cover completion storage capacity, which may
-  exceed the configured depth.
+- **Configured draft length and vLLM speculative-decoding aliases (Prometheus text only).**
+  `flare_speculative_draft_tokens` reports the maximum proposal depth of the
+  selected speculative graphs before any requests run, or zero with speculation
+  disabled. The `depth` series of `flare_speculative_drafts_total` cover
+  completion storage capacity, which may exceed the configured depth. When
+  speculative decoding is active (`flare_speculative_draft_tokens > 0` or
+  `flare_draft_request_rounds_total > 0`), `/metrics` emits five aliases for
+  `vllm bench serve`:
+
+  - `vllm:spec_decode_num_drafts_total` (`flare_draft_request_rounds_total`)
+  - `vllm:spec_decode_num_draft_tokens_total` (`flare_verification_draft_tokens_total`)
+  - `vllm:spec_decode_num_accepted_tokens_total` (`flare_accepted_draft_tokens_total`)
+  - `vllm:spec_decode_num_verified_tokens_total` (`flare_verification_draft_tokens_total`)
+  - `vllm:spec_decode_num_accepted_tokens_per_pos_total{position}` (accepted drafts
+    by zero-based position)
+
+  Each scrape reads all five aliases from one snapshot. They count live lanes
+  that advance generation in speculative and mixed graphs. They exclude retired
+  lanes, device errors and terminal no-ops. Offers are capped at the lane's
+  token budget minus one; accepted drafts are capped at that offer. The
+  per-position counts sum to the accepted token total. Non-speculative cores
+  omit all `vllm:spec_decode_*` series.
+
+  `/metrics` omits `vllm:spec_decode_num_draft_tokens_per_pos_total` because
+  `vllm bench serve` releases before [vLLM PR #67610](https://github.com/vllm-project/vllm/pull/67610)
+  match `"num_draft_tokens"` by substring. They count offered tokens twice if
+  both the scalar and per-position series are present. These releases divide
+  each position's accepted count by `vllm:spec_decode_num_drafts_total`, which
+  understates later positions when draft lengths vary. Clients with PR #67610
+  report exact scalar totals, acceptance rate and acceptance length, but report
+  `NaN` for per-position rates without the per-position offered series.
+  `flare_speculative_drafts_total` provides offered and accepted counts by
+  one-based depth and source for raw speculative graph outcomes, including
+  lanes retired after submission.
 - **Dashboard `DEPTH`.** `Δverification_drafts / Δverification_rounds` over the
   window (planned per-request draft lengths including zero-draft rounds,
   excluding prefill, resume sampling, padding, failed lanes, and non-progressing
@@ -423,7 +492,7 @@ offload, and async-transfer series. Key invariants:
   referenced by active requests appear in both `flare_request_kv_pages` and
   `flare_cached_kv_pages_pinned`.
 
-## Administration: VMM sleep, wake, and cache reset
+## Administration: VMM sleep, wake, KV cache capacity, and cache reset
 
 Administration routes require `Authorization: Bearer KEY` and/or
 `x-api-key: KEY` when a serving key is configured, enforce browser origin
@@ -433,19 +502,60 @@ timeout, `413` on oversize), and bypass generation admission limits so operators
 can manage a paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
 
-- `GET /v1/sleep`: returns `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes"}` (HTTP 503 if the runtime is unavailable).
-- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`) and
-  `timeout_seconds` (`1..=3600`, default `30`) in query parameters or JSON body.
-  Pauses HTTP admission, waits up to `timeout_seconds` for in-flight requests and
-  any attached Selene offload transfers to drain (returning HTTP 409 Conflict
-  and resuming admission on drain timeout or pinned-checkpoint conflict), evicts
+- `GET /v1/sleep`: returns
+  `{"is_sleeping", "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "warm_sleep_prefixes"}`
+  (HTTP 503 if the runtime is unavailable). `warm_sleep_prefixes` is a
+  lower-bound count of host-stored prefix checkpoints confirmed at sleep entry
+  with `warm_index` enabled (host-store drops or expirations clear local
+  host-stored markers without re-offering already stored checkpoints). The count
+  persists across a level change and is zero while awake or when sleep records
+  no checkpoints. The count is independent of support for live KV cache resizing.
+  While Host-VMM chunks remain, the response also includes
+  `"progressive": {"active", "total_chunks", "device_chunks", "host_chunks", "total_bytes", "device_bytes", "host_bytes"}`.
+  `active` is false if promotion has halted. `progressive` is omitted once all
+  chunks reside in device memory.
+- `POST /v1/sleep`: accepts optional `level` (`1` or `2`, default `1`),
+  `timeout_seconds` (`1..=3600`, default `30`), `backing` (`"host_ram"` default
+  or `"host_vmm"` for single-host level 1), `warm_index` (boolean), and
+  `chunk_bytes` (positive byte granularity up to `isize::MAX` when
+  `backing="host_vmm"`, default `16777216`,
+  rounded up to `lcm(device_granularity, host_granularity)` when partitioning
+  chunks, which determines `total_chunks`) in query parameters or JSON body.
+  A parameter given in both places must agree.
+  `backing="host_vmm"` stores level-1 weight backups in granule-aligned
+  `CU_MEM_LOCATION_TYPE_HOST` VMM handles, probing Host-VMM support during
+  pre-validation and failing closed with HTTP 400 (`unsupported_feature`) before
+  pausing admission or evicting prefix-cache checkpoints if any rank lacks CUDA
+  Host-VMM support or on multi-host clusters or diffusion runtimes (and HTTP 400
+  for `level=2`).
+  Re-sleeping at level 1 with a different `backing` while already sleeping at
+  level 1 returns HTTP 409 Conflict; re-sleeping with the matching `backing`
+  remains idempotent.
+  Pauses HTTP admission, waits up to `timeout_seconds` for
+  in-flight requests and any attached Selene offload transfers to drain
+  (returning HTTP 409 Conflict and resuming admission on drain timeout or
+  pinned-checkpoint conflict). Omitting `warm_index` allows up to 75% of the
+  native sleep timeout for a best-effort flush of pending Selene publications
+  without counting preserved checkpoints. With `warm_index` set to false, or
+  without a host store, sleep discards publications not yet submitted to the
+  host store and records a count of zero. With `warm_index` true and a Selene host
+  store attached, sleep first submits pending prefix checkpoints to the host
+  store, refuses new exports, and waits within the same timeout until no store
+  transfer or export remains in flight (HTTP 409 Conflict on timeout);
+  publications the host store keeps deferring once no transfer is in flight
+  (for example, while the store is full) are discarded rather than awaited.
+  It then counts only ready checkpoints the host store has confirmed storing.
+  `--sleep-on-idle` and `flare orbit sleep` use the `warm_index`
+  default. After the drain, sleep evicts
   GPU prefix-cache checkpoints, pauses persistent workers and
   `Execution.async_transfers` channels, synchronizes CUDA contexts across ranks,
   and unmaps unpinned CUDA VMM physical allocations while preserving fixed
   device virtual address reservations, captured `CUgraphExec` instances,
   mapped-host buffers (including RoCE RDMA memory regions and async-transfer
   control regions), pinned host pools, and RoCE device counters. Returns
-  `{"is_sleeping": true, "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "evicted_checkpoints", "evicted_pages", "elapsed_ms"}`.
+  `{"is_sleeping": true, "level", "reclaimed_bytes", "kept_mapped_bytes", "host_backup_bytes", "evicted_checkpoints", "evicted_pages", "warm_preserved_checkpoints", "elapsed_ms"}`,
+  where `warm_preserved_checkpoints` is the count reported by `GET /v1/sleep`
+  as `warm_sleep_prefixes`.
   Level `1` backs up payload-backed fixed device slabs (excluding reloadable
   `Capacity::DEVICE_POOL` / async-transfer device pools) to host RAM for H2D
   restore on wake, preflighting available host RAM plus service headroom and
@@ -453,7 +563,7 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   (rolling back if allocation fails); level `1` is rejected with HTTP 400
   (`unsupported_feature`) on unified-memory integrated GPUs
   (`CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`) because host backups share the same
-  physical DRAM—use `level=2` there. Level `2` drops weight backing without
+  physical DRAM. Use `level=2` there. Level `2` drops weight backing without
   host backups and reloads from local core files on wake. Transitioning from
   level `1` to level `2` while sleeping drops the host backup without waking;
   level `2` to level `1` returns HTTP 400. Cores using non-VMM device
@@ -466,7 +576,39 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   coalesce onto one serialized wake before admission without overriding an
   explicit `Server::pause_admission()`. Automatic idle sleep can be configured
   with `--sleep-on-idle` and `--sleep-on-idle-level` ([CLI design](cli-design.md)).
-- `POST /v1/wake_up`: recreates VMM physical handles across the retained fixed
+- `POST /v1/wake_up`: accepts optional `mode` (`"blocking"` default or
+  `"progressive"` for single-host level-1 wakes; empty body or `{}` remains
+  valid, unknown query or JSON fields return HTTP 400) and `upgrade_chunk_bytes`
+  (positive byte granularity up to `isize::MAX` when `mode="progressive"`,
+  default `16777216`, rounded up to `lcm(device_granularity, host_granularity)`
+  when partitioning chunks, which determines `total_chunks`) in query parameters
+  or JSON body. `mode="progressive"` is
+  rejected with HTTP 400 when sleeping at level 2 and fails closed with HTTP 400
+  (`unsupported_feature`) if any rank lacks CUDA Host-VMM support or on
+  multi-host clusters or diffusion runtimes. With `mode="progressive"` on
+  level-1 sleep, weights backed by Host-VMM (or upgraded from host RAM backups
+  after host-memory headroom preflight) are mapped zero-copy across their
+  retained fixed device virtual addresses so serving resumes immediately, while
+  the worker incrementally promotes `max(64 MiB, aligned_chunk_bytes)` per rank
+  (`DEFAULT_IDLE_PROMOTION_BUDGET_BYTES = 64 MiB`, always promoting at least one
+  chunk per fence so larger aligned chunks make forward progress) per quiesced
+  idle pause/sync fence back into local Device VRAM. Before pausing workers,
+  each rank preflights `cuMemGetInfo_v2` free VRAM for its next chunk so obvious
+  VRAM shortfalls skip worker teardown/respawn; each committed fence executes
+  `pause_workers`, `cuCtxSynchronize`, and `resume_workers` across ranks,
+  exposing `"progressive"` progress in the wake response and `GET /v1/sleep`
+  until complete. On consecutive no-progress VRAM OOM failures, the worker
+  applies capped exponential backoff (1s, 2s, 4s, 8s, 16s), logs a warning, and
+  halts background promotion retries on the 6th consecutive no-progress failure
+  (reporting `"progressive": {"active": false, ...}` with the remaining
+  `host_chunks`/`host_bytes` on `GET /v1/sleep` while continuing to serve safely
+  from remaining Host-VMM chunks). After freeing GPU memory, call
+  `POST /v1/wake_up?mode=progressive` while awake to re-arm background promotion
+  for the remaining Host-VMM chunks (resetting the consecutive OOM failure
+  counter), or run a full `POST /v1/sleep` + `POST /v1/wake_up` cycle. Re-sleeping with `backing="host_vmm"` while promotion is still
+  active reuses already-resident Host-VMM chunks on ranks with pending
+  promotion (preserving their active chunk geometry) while any rank whose
+  promotion already finished partitions freshly using `chunk_bytes`. Recreates VMM physical handles across the retained fixed
   virtual addresses (preserving multi-VA physical aliasing in shared KV/state
   pools and cross-GPU P2P access grants) and restores model state. On level `1`
   wake, Helios remaps fixed allocations and shared KV/state pools and restores
@@ -492,8 +634,68 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   wake and rollback drains and unmaps newly staged ranges cleanly, backups stay
   intact so `POST /v1/wake_up` can be retried once VRAM is free; if rollback
   drain or unmap fails, the rank is poisoned (with staged mappings retained on
-  an unconfirmed drain) and the server must be restarted. Idempotent when
-  already awake.
+  an unconfirmed drain) and the server must be restarted. Returns
+  `{"is_sleeping": false, "level": null, "restored_bytes", "warm_preserved_checkpoints", "elapsed_ms"}`,
+  reporting and then clearing the prefix count recorded at sleep. Idempotent
+  when already awake. Device KV chunks unmapped by a cache shrink stay
+  unmapped across sleep and wake.
+- `GET /v1/cache/capacity`: returns the live KV cache capacity
+  `{"supported", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "page_bytes", "granule_pages"}`
+  (HTTP 503 if the runtime is unavailable). Byte fields sum over local ranks;
+  `page_bytes` is the device KV bytes of one page across all ranks and planes;
+  `granule_pages` is the widest device VMM chunk, in pages, that a resize
+  maps or unmaps as a unit. `supported` is true when the VMM controller can
+  unmap device KV chunks on every local rank. It is false, with zero
+  page and byte fields, on diffusion and stateless encode runtimes, integrated GPUs, multi-host
+  clusters, cores without such a chunk, and after a CUDA failure poisons the
+  VMM controller.
+- `POST /v1/cache/capacity`: shrinks or grows the device VRAM backing the KV
+  page pool while generation continues, without pausing HTTP admission or
+  recapturing CUDA graphs. Accepts exactly one of `target_kv_bytes` (absolute
+  device KV bytes across local ranks), `delta_bytes` (signed change; negative
+  shrinks, positive grows), or `target_device_pages` (absolute active device
+  page count), plus optional `timeout_seconds` (`1..=3600`, default `30`), in
+  query parameters or JSON body (a parameter given in both places must agree;
+  zero or several targets return HTTP 400). Byte targets select the smallest
+  common VMM chunk boundary across local ranks whose physical mapped KV bytes is
+  at least the requested byte target, and page targets round up to the next VMM
+  chunk boundary that is valid on every local rank. Page `0`, which captured
+  graphs use as the padded
+  page-table target, the lowest chunk granule, device chunks that cannot be
+  unmapped, and the device pages above them stay mapped
+  ([scheduling runtime](scheduling-runtime-design.md#live-vmm-kv-cache-resizing)).
+  A shrink withholds the pages to unmap (the hole) and any snapshot rows
+  aliasing those pages from new allocations. While serving continues, the runtime
+  migrates idle checkpoints out of the hole to lower device or host-VMM pages,
+  evicts idle checkpoints that cannot move (including checkpoints whose
+  snapshot rows alias the hole), and waits for active requests holding hole
+  pages to release them. Once the hole is empty, it waits for submitted graph
+  steps, KV migrations, and host-store transfers to finish, pauses persistent
+  workers and async-transfer channels, and unmaps the hole's physical
+  allocations on every local rank. A grow maps, grants peer access to, and
+  zeroes new physical allocations before returning the pages to the pool.
+  Returns
+  `{"previous_device_pages", "active_device_pages", "max_device_pages", "active_device_bytes", "max_device_bytes", "reclaimed_bytes", "restored_bytes", "migrated_pages", "evicted_pages", "elapsed_ms"}`.
+  A shrink that does not empty the hole within `timeout_seconds` returns HTTP
+  409 Conflict and restores the previous pool; a shutdown during the drain
+  returns HTTP 503. Resizing while asleep returns HTTP 409 Conflict.
+  Multi-host clusters, diffusion and stateless encode runtimes, integrated GPUs, and cores without
+  a device KV chunk eligible for resizing return HTTP 400 (`unsupported_feature` or
+  `invalid_request`), as do targets above the startup device KV capacity. A
+  grow that runs out of device memory unmaps what it had mapped on every rank,
+  keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`); any
+  other CUDA failure while unmapping or mapping poisons the VMM controller and
+  returns HTTP 500. Resize requests serialize with sleep, wake, and other
+  administration requests. As with `POST /v1/sleep`, a body read failure
+  (HTTP 400), read timeout (HTTP 408), or oversized body (HTTP 413) returns
+  `{"error": {"message": "...", "type": "invalid_request_error"}}` without
+  `param` or `code`. Parameter validation and runtime errors from
+  `/v1/cache/capacity` use the body
+  `{"error": {"message", "type", "param": null, "code"}}`, where `type` is
+  `invalid_request_error` for HTTP 4xx and `server_error` for HTTP 5xx, and
+  `code` is `invalid_request` or `unsupported_feature` (HTTP 400), `conflict`
+  (HTTP 409), `capacity_exhausted` or `server_unavailable` (HTTP 503), or
+  `server_error` (HTTP 500).
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
@@ -649,21 +851,22 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
   DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
-  Qwen/ChatML, GLM, TMLv0, and `DELIMITED_ARGS_JSON` constrain required and
-  named calls during generation even for non-strict tools. Non-strict arguments
-  still stream without schema validation. With DSML and `DELIMITED_ARGS_JSON`,
-  optional reasoning and whitespace may precede a forced call, but prose and
-  EOS cannot. In `"auto"` mode, prose may introduce a call without an answer
-  constraint; with `DELIMITED_ARGS_JSON`, Lark-constrained prose may also
-  precede a call (as well as tool-only and answer-only turns), while JSON
-  answers (`json_object` or `json_schema`) remain terminal. A forced choice
-  alone does not add a grammar for assistant continuations, custom token stops,
-  `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content` or
-  `OutputStart::ToolBody`), pre-opened DSML blocks (`OutputStart::ToolBody`),
-  Lark answers on DSML, Qwen/ChatML, and GLM, or DSML selected tool names
-  outside the wire identifier set (quotes, angle brackets, `&`, `\`, `｜`,
-  whitespace, control characters, or >256 bytes), which fall back to
-  unconstrained generation with post-completion validation.
+  Qwen/ChatML, GLM, TMLv0, ATEM, and `DELIMITED_ARGS_JSON` constrain required
+  and named calls during generation even for non-strict tools. Non-strict
+  arguments still stream without schema validation (ATEM enforces closed
+  `<atem:parameter>` tags while leaving parameter values unconstrained). With
+  DSML and `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede
+  a forced call, but prose and EOS cannot. In `"auto"` mode, prose may
+  introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
+  Lark-constrained prose may also precede a call (as well as tool-only and
+  answer-only turns), while JSON answers (`json_object` or `json_schema`)
+  remain terminal. A forced choice alone does not add a grammar for assistant
+  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
+  starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
+  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM,
+  or DSML selected tool names outside the wire identifier set (quotes, angle
+  brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
+  which fall back to unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
@@ -964,6 +1167,7 @@ supported.
   use the prefix-cache scheduler (`POST /v1/chat/completions`,
   `POST /v1/completions`, `POST /v1/messages`, `POST /v1/responses`,
   `GET /v1/responses` WebSocket upgrade, `POST /v1/audio/speech`,
+  `POST /v1/audio/transcriptions`, `POST /v1/audio/translations`,
   `POST /v1/decisions`, and `POST /v1/systemone`; `POST /v1/messages/count_tokens`
   does not generate and ignores `Cache-Control`) honor the standard
   case-insensitive, argument-less RFC 9111 `Cache-Control: no-store` request
@@ -1174,8 +1378,11 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `--wake-on-request`, draining in-flight diffusion steps, image preprocessing,
   streaming image responses, and background video jobs before releasing VMM
   physical backing and waking transparently on arriving `/v1/images/generations`,
-  `/v1/images/edits`, `/v1/videos`, and `/v1/audio/speech` requests. When no VMM
-  sleep controller is attached, `POST /v1/sleep` returns HTTP 400 on both
+  `/v1/images/edits`, `/v1/videos`, and `/v1/audio/speech` requests.
+  Pure-diffusion cores accept only the default `backing="host_ram"` sleep and
+  `mode="blocking"` wake. They return HTTP 400 `unsupported_feature` for
+  `backing="host_vmm"` or `mode="progressive"`. When no VMM sleep controller
+  is attached, `POST /v1/sleep` returns HTTP 400 on both
   runtimes, `POST /v1/wake_up` returns HTTP 400 on `ServingRuntime::Diffusion`
   and is an idempotent HTTP 200 no-op (`restored_bytes: 0`) on
   `ServingRuntime::Text`, and `GET /v1/sleep` remains a status query.
@@ -1234,9 +1441,11 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
 
 ## Audio speech
 
-Enabled on autoregressive cores whose `CoreCapabilities::serves_audio_speech()`
-is true (declaring at least one streaming `AUDIO_PCM_F32` output on a
-non-diffusion graph). Speech-capable cores advertise `"/v1/audio/speech"` and
+Enabled on cores whose `CoreCapabilities::serves_audio_speech()` is true:
+either autoregressive cores declaring at least one streaming `AUDIO_PCM_F32`
+output on a non-diffusion graph, or diffusion cores declaring a standalone
+`AUDIO_PCM_F32` output on `DIFFUSION_DECODE` (without a co-emitted
+`VIDEO_NV12_U8` track). Speech-capable cores advertise `"/v1/audio/speech"` and
 `"/v1/audio/voices"` in `model_info.supported_endpoints`, `"audio_speech"` in
 Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
 
@@ -1247,18 +1456,29 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `X-Audio-Sample-Rate` and `X-Audio-Channels` headers. Setting `stream: true`
   with `stream_format: "audio"` (default) streams chunked binary audio; setting
   `stream_format: "sse"` streams `speech.audio.delta` (base64 audio chunks)
-  followed by `speech.audio.done` (with token usage) or `error`. `language`
-  values are validated against `FrontendContract.speech.languages` (rejected
-  with HTTP 400 when unknown). Voice conditioning uses reference audio via
-  `AUDIO_ENCODE` and `AudioInputCapacity`: callers pass either inline
-  base64/data-URI `ref_audio` or a registered `voice` (by generated ID or
-  user-chosen name, or `{"id": "..."}`) stored under `--audio-voices-dir`; the
-  two cannot be combined, and `AUDIO_ENCODE`-enabled cores require one of them.
-  `instructions`, `ref_text`, and non-unit `speed` (when the core declares no
-  `"speed"` core parameter) return HTTP 400 when unsupported. Sampling
-  parameters are clamped to core-declared ranges; `max_tokens: 0` is rejected.
-  Prefix-cache keys isolate requests by `language_index` and a SHA-256 digest
-  of the prepared `audio_reference` PCM.
+  followed by `speech.audio.done` (with token usage) or `error`. On
+  autoregressive cores, `language` values are validated against
+  `FrontendContract.speech.languages` (rejected with HTTP 400 when unknown);
+  voice conditioning uses reference audio via `AUDIO_ENCODE` and
+  `AudioInputCapacity` (inline base64/data-URI `ref_audio` or registered
+  `voice`, mutually exclusive and required when `AUDIO_ENCODE` is enabled);
+  sampling parameters are clamped to core-declared ranges (`max_tokens: 0` is
+  rejected); and prefix-cache keys isolate requests by `language_index` and a
+  SHA-256 digest of the prepared `audio_reference` PCM. On standalone diffusion
+  `AUDIO_PCM_F32` cores, requests run the core's `DIFFUSION_ENCODE` ->
+  `DIFFUSION_DENOISE` (`default_steps`) -> `DIFFUSION_DECODE` schedule with
+  optional `seed` (defaulting to OS entropy) and `core_parameters` (including
+  `"speed"` when declared; conflicting top-level `speed` and
+  `core_parameters.speed` or unknown/non-finite `core_parameters` return HTTP
+  400), delivering the decoded buffer in one shot or as a single streamed/SSE
+  payload; autoregressive-only parameters (`temperature`, `top_p`, `top_k`,
+  `repetition_penalty`, `max_tokens`), `language`, `instructions`, `ref_audio`,
+  `ref_text`, and `voice` return HTTP 400, and non-unit `speed` returns HTTP 400
+  when the core declares no `"speed"` core parameter. On standalone diffusion
+  audio cores without an autoregressive streaming audio output,
+  `GET /v1/audio/voices` reports `voice_cloning: false`,
+  `supports_instructions: false`, `supports_ref_text: false`, and empty
+  `languages`/`default_language`, and `POST /v1/audio/voices` returns HTTP 400.
 - **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
   `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
   (stored under `--audio-voices-dir`), `languages`, `default_language`,
@@ -1272,6 +1492,46 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   and `<id>.wav` (bounded by 256 voices and 1 GiB aggregate WAV bytes). `DELETE`
   accepts a voice ID or name, removes both files, and returns
   `{"id": "...", "object": "audio.voice.deleted", "deleted": true}` or HTTP 404.
+
+## Audio transcription and translation
+
+Enabled on single-clip text-outputting cores declaring
+`FrontendContract.transcription` alongside `ModelContract.audio_input` and an
+`AUDIO_ENCODE` graph (mutually exclusive with `AUDIO_PCM_F32` /
+`FrontendContract.speech` on the shared `audio_input`; distinct from multi-turn
+omni chat `input_audio`). Cores with non-empty `prompt_template` advertise
+`"/v1/audio/transcriptions"` in `model_info.supported_endpoints`,
+`"audio_transcription"` in Ollama `capabilities`, and `"audio-transcriptions"`
+in mDNS `protocols`; cores with non-empty `translation_prompt_template`
+similarly advertise `"/v1/audio/translations"`, `"audio_translation"`, and
+`"audio-translations"`. Dedicated non-chat ASR cores (empty `assistant_marker`,
+no tools, reasoning, or `prefix_boundary`) report
+`model_info.mode = "audio_transcription"`, omit all chat, completions, and gRPC
+continuation routes from discovery, skip grammar compilation, and reject
+`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/messages`, and
+`ContinuationService` with `unsupported_feature`.
+
+- **`POST /v1/audio/transcriptions` and `POST /v1/audio/translations`.** Accepts
+  `multipart/form-data` with required WAV `file` (or `audio`), optional `model`,
+  `language` (defaults to `default_language` when set, auto-detects when empty
+  unless `LANGUAGE_INDEX` is bound with multiple languages), `prompt` (accepted
+  when the compiled template consumes `prompt` for the active request context;
+  ignored prompts return HTTP 400 `unsupported_feature`),
+  `response_format` (`"json"` default, `"text"`, or `"verbose_json"` reporting
+  `task`, `language`, `duration`, and `text`; `"srt"`, `"vtt"`,
+  `"diarized_json"`, `timestamp_granularities[]`, and `chunking_strategy` return
+  HTTP 400 `unsupported_feature`), `temperature` (resolved through the shared
+  `sampling_defaults` and `sampling_ranges` clamping path; omitted inherits core
+  defaults), and `stream` (`true` streams OpenAI SSE `transcript.text.delta` and
+  `transcript.text.done` events and requires `response_format` `"json"` or
+  omitted; generation is validated and enqueued before returning HTTP `200`).
+  Multipart uploads enforce the shared `audio_input` `max_body_bytes` budget
+  (HTTP `413` `request_too_large`) and a 60 s body-read deadline (HTTP `408`).
+  Input WAVs are resampled to `audio_input` geometry and bounded strictly to
+  `16..=audio_input.max_samples` (longer clips return HTTP `400`). Prompts are
+  rendered by the core's sandboxed Jinja `prompt_template` or
+  `translation_prompt_template`, keeping untrusted `prompt` text encoded as
+  ordinary tokens so it cannot inject control tokens.
 
 ## Clients and tests
 
@@ -1303,11 +1563,17 @@ questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Questions run sequentially after a shared state message
-(reusing prefix) with thinking disabled where supported, an `Answer:` cue, and
-verified single-token labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via
-one-token `logprob_token_ids` (requires explicit-ID logprob inputs). PNG/JPEG
-image assets require `TypeSafe-Danger-Zone-Images: true`, a vision core, and
+unsupported cores). Decision scoring requires explicit-ID generation logprobs:
+a core whose manifest declares `logprob_token_ids` (non-zero
+`logprob_token_id_capacity`). Standard exported text cores include
+`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
+adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
+HTTP 400.
+Questions run sequentially after a shared state message (reusing prefix) with
+thinking disabled where supported, an `Answer:` cue, and verified single-token
+labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
+`logprob_token_ids`. PNG/JPEG image assets require
+`TypeSafe-Danger-Zone-Images: true`, a vision core, and
 base64 or uncompressed `multipart/form-data` (`request` JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
 `data_base64`; unused assets are rejected; compressed multipart returns
@@ -1326,7 +1592,11 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
-non-special token.
+non-special token. Decision scoring requires the same explicit-ID generation
+logprob capability as `POST /v1/systemone`: a core whose manifest declares
+`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
+exported text cores include by default. `--prompt-logprobs` is not required,
+and cores without `logprob_token_ids` return HTTP 400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 

@@ -319,7 +319,7 @@ pub(super) fn test_device_load_plan(
             target: ChunkTarget::Contiguous {
                 destination,
                 memory: Memory::Device,
-                alloc_index: 0,
+                scan_span: None,
                 alloc_offset: 0,
             },
         }],
@@ -330,6 +330,8 @@ pub(super) fn test_device_load_plan(
             slots: 1,
             per_rank_budget: chunk_bytes,
         },
+        scan_spans: Vec::new(),
+        unified_memory: false,
     }
 }
 

@@ -1535,12 +1535,12 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. }) => {
+            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. } | DiffusionEvent::CompletedAudio(_)) => {
                 fail_job_blocking(
                     store,
                     id,
                     "server_error",
-                    "video generation received unexpected image output".to_owned(),
+                    "video generation received unexpected non-video output".to_owned(),
                     deleted,
                 )
                 .await;
@@ -1940,6 +1940,7 @@ mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
+            transcription: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),

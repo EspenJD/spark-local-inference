@@ -84,6 +84,8 @@ pub struct AudioOutputVariant {
     pub channels: u8,
     pub max_samples_per_step: usize,
     pub streaming: bool,
+    pub diffusion: bool,
+    pub patch_tokens: u64,
     pub default_variant: bool,
 }
 
@@ -102,6 +104,16 @@ pub struct SpeechCapabilities {
     pub supports_ref_text: bool,
 }
 
+/// Structural audio transcription capabilities derived from `FrontendContract.transcription`
+/// and graph I/O bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranscriptionCapabilities {
+    pub has_transcription: bool,
+    pub has_translation: bool,
+    pub binds_language_index: bool,
+    pub dedicated: bool,
+}
+
 /// Structural input/output modalities and variant geometry derived from a loaded core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreCapabilities {
@@ -117,6 +129,7 @@ pub struct CoreCapabilities {
     pub embedding_dim: Option<usize>,
     pub score_dim: Option<usize>,
     pub speech: Option<SpeechCapabilities>,
+    pub transcription: Option<TranscriptionCapabilities>,
     pub iteration_bounds: Option<IterationBounds>,
 }
 
@@ -140,6 +153,7 @@ impl CoreCapabilities {
         let mut prompt_logprobs = false;
         let mut diffusion_encode_binds_image = false;
         let mut prefill_binds_audio_feature_slot = false;
+        let mut binds_language_index = false;
         let mut preview_images = false;
         let mut image_outputs = Vec::new();
         let mut video_outputs = Vec::new();
@@ -173,6 +187,9 @@ impl CoreCapabilities {
                     }
                     ValueSource::AudioFeatureSlot if is_prefill_or_mixed => {
                         prefill_binds_audio_feature_slot = true;
+                    }
+                    ValueSource::LanguageIndex => {
+                        binds_language_index = true;
                     }
                     _ => {}
                 }
@@ -390,6 +407,7 @@ impl CoreCapabilities {
                     }
                     video_outputs[v_idx].audio = Some(audio);
                 } else {
+                    let is_diffusion = descriptor.kind == crate::execution::GraphKind::DiffusionDecode;
                     audio_outputs.push(AudioOutputVariant {
                         graph_name: descriptor.name.clone(),
                         graph_index,
@@ -399,6 +417,12 @@ impl CoreCapabilities {
                         max_samples_per_step: audio.samples_per_channel,
                         streaming: semantics.has_standalone_ar_audio_output()
                             && semantics.kind.is_text_forward(),
+                        diffusion: is_diffusion,
+                        patch_tokens: if is_diffusion {
+                            descriptor.token_capacity as u64
+                        } else {
+                            0
+                        },
                         default_variant,
                     });
                 }
@@ -484,7 +508,9 @@ impl CoreCapabilities {
         }
 
         let image_editing = contract.vision.enabled() && diffusion_encode_binds_image;
-        let voice_cloning = contract.audio_input.enabled() && prefill_binds_audio_feature_slot;
+        let voice_cloning = contract.audio_input.enabled()
+            && prefill_binds_audio_feature_slot
+            && contract.frontend.transcription.is_none();
         let speech = if !audio_outputs.is_empty() || contract.frontend.speech.is_some() {
             let sf = contract.frontend.speech.as_ref();
             Some(SpeechCapabilities {
@@ -503,6 +529,25 @@ impl CoreCapabilities {
             None
         };
 
+        let transcription = contract
+            .frontend
+            .transcription
+            .as_ref()
+            .filter(|tf| {
+                contract.audio_input.enabled()
+                    && has_text_output
+                    && !contract.has_audio_output()
+                    && contract.frontend.speech.is_none()
+                    && (!tf.prompt_template.trim().is_empty()
+                        || !tf.translation_prompt_template.trim().is_empty())
+            })
+            .map(|tf| TranscriptionCapabilities {
+                has_transcription: !tf.prompt_template.trim().is_empty(),
+                has_translation: !tf.translation_prompt_template.trim().is_empty(),
+                binds_language_index,
+                dedicated: contract.is_dedicated_transcription(),
+            });
+
         Ok(Self {
             input_modalities,
             output_modalities,
@@ -516,6 +561,7 @@ impl CoreCapabilities {
             embedding_dim,
             score_dim,
             speech,
+            transcription,
             iteration_bounds: contract.iteration_bounds,
         })
     }
@@ -543,10 +589,28 @@ impl CoreCapabilities {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
     }
 
-    /// Whether this core exposes at least one streaming autoregressive audio output variant
-    /// (`/v1/audio/speech`, `/v1/audio/voices`).
+    /// Whether this core exposes at least one servable audio output variant
+    /// (streaming autoregressive or standalone diffusion `AUDIO_PCM_F32`) on `/v1/audio/speech`.
     pub fn serves_audio_speech(&self) -> bool {
-        self.produces(Modality::Audio) && self.default_streaming_audio_output().is_some()
+        self.produces(Modality::Audio)
+            && (self.default_streaming_audio_output().is_some()
+                || self.default_diffusion_audio_output().is_some())
+    }
+
+    /// Whether this core declares a transcription prompt template (`/v1/audio/transcriptions`).
+    pub fn serves_audio_transcription(&self) -> bool {
+        self.transcription.is_some_and(|t| t.has_transcription)
+    }
+
+    /// Whether this core declares a translation prompt template (`/v1/audio/translations`).
+    pub fn serves_audio_translation(&self) -> bool {
+        self.transcription.is_some_and(|t| t.has_translation)
+    }
+
+    /// Whether this core is a dedicated non-chat ASR core (transcription declared with an empty
+    /// `assistant_marker`).
+    pub fn is_dedicated_audio_transcription(&self) -> bool {
+        self.transcription.is_some_and(|t| t.dedicated)
     }
 
     /// Default streaming autoregressive `AUDIO_PCM_F32` output variant, if any.
@@ -557,6 +621,64 @@ impl CoreCapabilities {
             return Some(first);
         }
         streaming.find(|v| v.default_variant).or(Some(first))
+    }
+
+    /// Standalone diffusion `AUDIO_PCM_F32` output variants (declared on `DIFFUSION_DECODE`
+    /// without a co-emitted `VIDEO_NV12_U8` track).
+    pub fn diffusion_audio_outputs(&self) -> impl Iterator<Item = &AudioOutputVariant> {
+        self.audio_outputs
+            .iter()
+            .filter(|v| v.diffusion && !v.streaming)
+    }
+
+    /// Index within `diffusion_audio_outputs()` of the default standalone diffusion audio variant.
+    pub fn default_diffusion_audio_output_index(&self) -> Option<usize> {
+        let mut iter = self.diffusion_audio_outputs().enumerate();
+        let (first_idx, first) = iter.next()?;
+        if first.default_variant {
+            return Some(first_idx);
+        }
+        iter.find(|(_, v)| v.default_variant)
+            .map(|(idx, _)| idx)
+            .or(Some(first_idx))
+    }
+
+    /// Default standalone diffusion `AUDIO_PCM_F32` output variant, if any.
+    pub fn default_diffusion_audio_output(&self) -> Option<&AudioOutputVariant> {
+        self.diffusion_audio_outputs()
+            .find(|v| v.default_variant)
+            .or_else(|| self.diffusion_audio_outputs().next())
+    }
+
+    /// Verify every standalone diffusion `AUDIO_PCM_F32` variant has a unique
+    /// `(batch_capacity, sample_rate, channels, max_samples_per_step)` identity in `manifest`.
+    pub fn validate_unique_diffusion_audio_variants(
+        &self,
+        manifest: &ExecutionManifest,
+    ) -> Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for variant in self.diffusion_audio_outputs() {
+            let descriptor = manifest
+                .graphs
+                .get(variant.graph_index)
+                .ok_or("diffusion audio output variant references an unknown graph index")?;
+            if !seen.insert((
+                descriptor.batch_capacity,
+                variant.sample_rate,
+                variant.channels,
+                variant.max_samples_per_step,
+            )) {
+                return Err(format!(
+                    "duplicate diffusion_decode audio variant {}Hz/{}ch/{} samples at batch_capacity {}",
+                    variant.sample_rate,
+                    variant.channels,
+                    variant.max_samples_per_step,
+                    descriptor.batch_capacity
+                )
+                .into());
+            }
+        }
+        Ok(())
     }
 
     /// Verify every `VIDEO_NV12_U8` variant has a unique
@@ -788,6 +910,7 @@ mod tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             core_parameters: vec![],
             iteration_bounds: Some(IterationBounds {

@@ -5,13 +5,14 @@
 """Trace and compile prepared forwards in workers without model storage."""
 
 from collections.abc import Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 import json
 import multiprocessing
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -34,6 +35,8 @@ _WORKER_DEVICE_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
 _COMPILE_GPUS: ContextVar[tuple[object, ...]] = ContextVar(
     "flare_compile_gpus", default=()
 )
+# Tight headroom floor for >16 GiB integrated GPUs while worker_device_bytes_override is active.
+_TIGHT_INTEGRATED_HEADROOM_BYTES = 2 << 30
 # Linux integrated SoCs with <= 16 GiB DRAM: measured 120 MiB CUDA context and 930 MiB MemAvailable
 # delta (1000 MiB VmHWM) for one spawned Inductor worker on 8 GiB Orin Nano. Concurrent workers
 # require 2 GiB each (total shared DRAM, including device storage); the single-worker floor admits
@@ -58,7 +61,11 @@ def _default_discrete_worker_device_bytes() -> int:
 
 @contextmanager
 def worker_device_bytes_override(nbytes: int | None):
-    """Temporarily scope the default worker device-memory estimate for a forward-compile block."""
+    """Temporarily scope the default worker device-memory estimate for a forward-compile block.
+
+    On integrated GPUs, an active override also lowers the >16 GiB headroom floor to 2 GiB
+    and lets a single-worker CompilePool reuse the parent CUDA context in-process.
+    """
     if nbytes is not None and (type(nbytes) is not int or nbytes < 1):
         raise ValueError("worker_device_bytes_override must be None or a positive integer")
     if nbytes is None:
@@ -95,25 +102,42 @@ def bind_compile_gpus(gpus=None):
         _COMPILE_GPUS.reset(token)
 
 
+def _normalize_compile_gpus(compile_gpus):
+    """Materialize a one-shot iterable once while preserving `None`, strings, bytes, and `()`."""
+    if compile_gpus is None or isinstance(compile_gpus, (str, bytes, bytearray)):
+        return compile_gpus
+    try:
+        return tuple(compile_gpus)
+    except TypeError:
+        return compile_gpus
+
+
 def _resolve_effective_compile_gpus(compile_gpus) -> tuple[bool, object]:
     """Resolve `(use_helpers, selection)` while distinguishing `None` (inherit) from `()` (disable)."""
     if compile_gpus is not None:
-        if isinstance(compile_gpus, (str, bytes, bytearray)):
-            return True, compile_gpus
-        try:
-            items = tuple(compile_gpus)
-        except TypeError:
-            return True, compile_gpus
-        if items:
-            return True, items
-        return False, ()
+        normalized = _normalize_compile_gpus(compile_gpus)
+        if isinstance(normalized, (str, bytes, bytearray)):
+            return True, normalized
+        if isinstance(normalized, tuple):
+            if normalized:
+                return True, normalized
+            return False, ()
+        return True, normalized
     bound = _COMPILE_GPUS.get()
     if bound:
         return True, bound
     return False, None
 
 
-def _worker_memory_budget(*, shared: bool, total_bytes: int, headroom_bytes: int) -> tuple[int, int, int, int]:
+def _staged_worker_bytes(*, shared: bool, total_bytes: int, device_bytes: int) -> int:
+    if shared and host_memory.is_small_integrated_memory(total_bytes):
+        return _SMALL_INTEGRATED_FORWARD_WORKER_BYTES
+    return host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+
+
+def _worker_memory_budget(
+    *, shared: bool, total_bytes: int, headroom_bytes: int, staged: bool = False,
+) -> tuple[int, int, int, int]:
     """Return `(device_bytes, worker_bytes, min_worker_bytes, headroom)` for one device topology."""
     if shared and host_memory.is_small_integrated_memory(total_bytes):
         return (
@@ -123,9 +147,15 @@ def _worker_memory_budget(*, shared: bool, total_bytes: int, headroom_bytes: int
             max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes),
         )
     device_bytes = _default_worker_device_bytes(shared=shared)
-    worker_bytes = host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+    staged_bytes = host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
+    worker_bytes = staged_bytes if staged else host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
     min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if shared else 0)
+    base_headroom = (
+        _TIGHT_INTEGRATED_HEADROOM_BYTES
+        if shared and _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
+        else host_memory._HEADROOM_BYTES
+    )
+    headroom = max(base_headroom, headroom_bytes if shared else 0)
     return device_bytes, worker_bytes, min_worker_bytes, headroom
 
 
@@ -965,6 +995,7 @@ class CompilerResources:
     min_worker_bytes: int | None = None
     per_gpu_capacities: tuple[int, ...] | None = None
     allow_inner_compile_threads: bool = False
+    staged_worker_bytes: int | None = None
 
     def __post_init__(self):
         if self.min_worker_bytes is None:
@@ -977,14 +1008,23 @@ class CompilerResources:
             )
         elif self.min_worker_bytes <= 0:
             raise ValueError("min_worker_bytes must be positive")
+        if self.staged_worker_bytes is not None and self.staged_worker_bytes <= 0:
+            raise ValueError("staged_worker_bytes must be positive")
+
+    def for_staged(self) -> "CompilerResources":
+        """Return a view sized for single-stage template compilation."""
+        if self.staged_worker_bytes is None or self.staged_worker_bytes >= self.worker_bytes:
+            return self
+        return replace(self, worker_bytes=self.staged_worker_bytes)
 
 
-def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, limit):
+def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, limit, staged=False):
     shared = torch.cuda.get_device_properties(device).is_integrated
     free, total = device_memory_info(device)
     device_bytes, worker_bytes, min_worker_bytes, headroom = _worker_memory_budget(
-        shared=shared, total_bytes=total, headroom_bytes=headroom_bytes,
+        shared=shared, total_bytes=total, headroom_bytes=headroom_bytes, staged=staged,
     )
+    staged_bytes = _staged_worker_bytes(shared=shared, total_bytes=total, device_bytes=device_bytes)
     max_workers = limit if compile_workers is not None else min(limit, _DEFAULT_MAX_WORKERS)
     available = host_memory.available_bytes()
     if shared:
@@ -1002,6 +1042,7 @@ def _sample_single_device_resources(device, *, headroom_bytes, compile_workers, 
     return CompilerResources(
         capacity, available, limit, worker_bytes, headroom, min_worker_bytes,
         allow_inner_compile_threads=allow_inner,
+        staged_worker_bytes=staged_bytes,
     )
 
 
@@ -1014,6 +1055,7 @@ def _sample_multi_gpu_resources(
     limit: int,
     rank: int,
     world_size: int,
+    staged: bool = False,
 ) -> tuple[CompilerResources, _GpuHardwareProfile, tuple[_ResolvedCompileGpu, ...], tuple[_ProbedCompileGpu, ...]]:
     target_hw, resolved_all, my_probed = _validate_and_probe_compile_gpus(
         device, effective_gpus, rank=rank, world_size=world_size, need_memory=True,
@@ -1022,8 +1064,9 @@ def _sample_multi_gpu_resources(
     target_ordinal = _resolve_cuda_device_ordinal(device)
     total_ref = min(item.total_bytes for item in my_probed) if my_probed else device_memory_info(device)[1]
     device_bytes, worker_bytes, min_worker_bytes, headroom = _worker_memory_budget(
-        shared=shared, total_bytes=total_ref, headroom_bytes=headroom_bytes,
+        shared=shared, total_bytes=total_ref, headroom_bytes=headroom_bytes, staged=staged,
     )
+    staged_bytes = _staged_worker_bytes(shared=shared, total_bytes=total_ref, device_bytes=device_bytes)
     available = host_memory.available_bytes()
     allow_inner = _supports_inner_compile_threads(shared=shared, total_bytes=total_ref)
     if not my_probed:
@@ -1032,6 +1075,7 @@ def _sample_multi_gpu_resources(
                 0, available, limit, worker_bytes, headroom, min_worker_bytes,
                 per_gpu_capacities=(),
                 allow_inner_compile_threads=allow_inner,
+                staged_worker_bytes=staged_bytes,
             ),
             target_hw,
             resolved_all,
@@ -1085,6 +1129,7 @@ def _sample_multi_gpu_resources(
         min_worker_bytes,
         per_gpu_capacities=per_gpu_caps,
         allow_inner_compile_threads=allow_inner,
+        staged_worker_bytes=staged_bytes,
     )
     return resources, target_hw, resolved_all, my_probed
 
@@ -1098,6 +1143,7 @@ def compiler_resources(
     compile_gpus=None,
     rank=0,
     world_size=1,
+    staged=False,
 ):
     """Sample a rank's device capacity and its host's compiler memory budget."""
     if type(headroom_bytes) is not int or headroom_bytes < 0:
@@ -1109,7 +1155,7 @@ def compiler_resources(
     use_helpers, effective_gpus = _resolve_effective_compile_gpus(compile_gpus)
     if not use_helpers:
         return _sample_single_device_resources(
-            device, headroom_bytes=headroom_bytes, compile_workers=compile_workers, limit=limit,
+            device, headroom_bytes=headroom_bytes, compile_workers=compile_workers, limit=limit, staged=staged,
         )
     resources, _, _, _ = _sample_multi_gpu_resources(
         torch.device(device),
@@ -1119,6 +1165,7 @@ def compiler_resources(
         limit=limit,
         rank=rank,
         world_size=world_size,
+        staged=staged,
     )
     return resources
 
@@ -1200,7 +1247,155 @@ def allocate_compile_threads(resources, workers, hosts, *, max_threads=None):
     return threads
 
 
+def _snapshot_inductor_caches():
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from torch._inductor.codecache import PyCodeCache
+
+    return (
+        set(CompiledTritonKernels._cache),
+        {id(mod) for mod in PyCodeCache.modules},
+        set(PyCodeCache.modules_no_attr),
+        set(PyCodeCache.linemaps),
+    )
+
+
+def _evict_inductor_caches(snapshot):
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from torch._inductor.codecache import PyCodeCache
+
+    prior_triton_keys, prior_module_ids, prior_no_attr_keys, prior_linemap_keys = snapshot
+    for key in list(CompiledTritonKernels._cache):
+        if key not in prior_triton_keys:
+            CompiledTritonKernels._cache.pop(key, None)
+    added_modules = [mod for mod in PyCodeCache.modules if id(mod) not in prior_module_ids]
+    if added_modules:
+        PyCodeCache.modules[:] = [
+            mod for mod in PyCodeCache.modules if id(mod) in prior_module_ids
+        ]
+        for mod in added_modules:
+            name = getattr(mod, "__name__", None)
+            if name is not None and sys.modules.get(name) is mod:
+                sys.modules.pop(name, None)
+    for key in list(PyCodeCache.modules_no_attr):
+        if key not in prior_no_attr_keys:
+            mod = PyCodeCache.modules_no_attr.pop(key, None)
+            if mod is not None:
+                name = getattr(mod, "__name__", None)
+                if name is not None and sys.modules.get(name) is mod:
+                    sys.modules.pop(name, None)
+    for key in list(PyCodeCache.linemaps):
+        if key not in prior_linemap_keys:
+            PyCodeCache.linemaps.pop(key, None)
+    PyCodeCache.stack_frames_for_code.cache_clear()
+
+
+class _DaemonSerialExecutor:
+    """Single-daemon-thread serial executor without ThreadPoolExecutor atexit registration."""
+
+    def __init__(self, *, thread_name: str = "flare-inprocess-compile"):
+        self._lock = threading.Lock()
+        self._queue: queue.Queue = queue.Queue()
+        self._shutdown = False
+        self._thread = threading.Thread(target=self._run, name=thread_name, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            future, fn, args = item
+            item = None
+            if not future.set_running_or_notify_cancel():
+                future = fn = args = None
+                continue
+            result = None
+            try:
+                result = fn(*args)
+            except BaseException as exc:  # noqa: BLE001 - Propagate worker failures to caller future.
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+            finally:
+                future = fn = args = result = None
+
+    def submit(self, fn, *args):
+        future = Future()
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            self._queue.put((future, fn, args))
+        return future
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        pending = []
+        with self._lock:
+            self._shutdown = True
+            if cancel_futures:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is not None:
+                        pending.append(item[0])
+            self._queue.put(None)
+        for future in pending:
+            future.cancel()
+            future.set_running_or_notify_cancel()
+        if wait and self._thread is not threading.current_thread():
+            self._thread.join()
+
+
 @_defer_full_collection()
+def _compile_forward_body(
+    payload,
+    device,
+    options,
+    path,
+    num_threads,
+    grad_enabled,
+    extra_roots,
+    sm_budget,
+    expected_hardware=None,
+):
+    runtime_patches.apply()
+    from .aot import _StageCompilePayload, _save_compiled_function, aot_forward
+    from .device_binding import bind_device
+    from .forward_metadata import loads
+    from .kv_codec import bind_active_sm_budget
+    from .source_identity import source_roots as bind_source_roots
+
+    loaded = None
+    artifact = None
+    try:
+        torch.set_num_threads(num_threads)
+        torch.set_grad_enabled(grad_enabled)
+        torch.cuda.set_device(device)
+        if expected_hardware is not None:
+            _verify_worker_hardware(device, expected_hardware)
+        # Propagate bound source roots and active SM budgets into compiler workers so
+        # guard pickling and active-SM queries match the parent rank.
+        with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget):
+            # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
+            with bind_device(device):
+                loaded = loads(payload)
+            if isinstance(loaded, _StageCompilePayload):
+                stage_options = dict(options)
+                if loaded.isolate_outputs and stage_options.get("memory_pool") == "combined":
+                    # Keep returned stage carry tensors out of the expandable intermediate pool so
+                    # downstream stages do not pin upstream intermediate pools in the CUDA graph pool.
+                    stage_options["memory_pool"] = "intermediates"
+                artifact = aot_forward(loaded.forward, options=stage_options, example_args=loaded.example_args)
+            else:
+                artifact = aot_forward(loaded, options=options)
+        _save_compiled_function(artifact, path)
+    finally:
+        # Clear local references so exception tracebacks do not pin deserialized forwards or artifacts.
+        artifact = None
+        loaded = None
+
+
 def _compile_forward(
     payload,
     device,
@@ -1211,35 +1406,36 @@ def _compile_forward(
     extra_roots=(),
     sm_budget=(None, None),
     expected_hardware=None,
+    in_process=False,
 ):
-    runtime_patches.apply()
-    from .aot import _StageCompilePayload, _save_compiled_function, aot_forward
-    from .device_binding import bind_device
-    from .forward_metadata import loads
-    from .kv_codec import bind_active_sm_budget
-    from .source_identity import source_roots as bind_source_roots
-
-    torch.set_num_threads(num_threads)
-    torch.set_grad_enabled(grad_enabled)
-    torch.cuda.set_device(device)
-    if expected_hardware is not None:
-        _verify_worker_hardware(device, expected_hardware)
-    # Propagate bound source roots and active SM budgets into spawned workers so
-    # guard pickling and active-SM queries match the parent rank.
-    with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget):
-        # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
-        with bind_device(device):
-            loaded = loads(payload)
-        if isinstance(loaded, _StageCompilePayload):
-            stage_options = dict(options)
-            if loaded.isolate_outputs and stage_options.get("memory_pool") == "combined":
-                # Keep returned stage carry tensors out of the expandable intermediate pool so
-                # downstream stages do not pin upstream intermediate pools in the CUDA graph pool.
-                stage_options["memory_pool"] = "intermediates"
-            artifact = aot_forward(loaded.forward, options=stage_options, example_args=loaded.example_args)
+    if not in_process:
+        _compile_forward_body(
+            payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget,
+            expected_hardware,
+        )
+        return
+    previous_num_threads = torch.get_num_threads()
+    previous_grad_enabled = torch.is_grad_enabled()
+    cache_snapshot = _snapshot_inductor_caches()
+    compile_failed = True
+    try:
+        _compile_forward_body(
+            payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget,
+            expected_hardware,
+        )
+        compile_failed = False
+    finally:
+        torch.set_grad_enabled(previous_grad_enabled)
+        torch.set_num_threads(previous_num_threads)
+        _evict_inductor_caches(cache_snapshot)
+        host_memory.release_unused(generation=0)
+        if compile_failed:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001 - Preserve the original compilation error.
+                pass
         else:
-            artifact = aot_forward(loaded, options=options)
-    _save_compiled_function(artifact, path)
+            torch.cuda.empty_cache()
 
 
 @dataclass
@@ -1374,6 +1570,12 @@ class _MultiGPUCompilePool:
             raise first_error
 
 
+class _SingleRankBatch(tuple):
+    """Three-tuple (units, workers, per_gpu_capacities) carrying optional inner compile_threads."""
+
+    compile_threads: int | None = None
+
+
 class CompilePool:
     def __init__(
         self,
@@ -1389,6 +1591,7 @@ class CompilePool:
         rank=0,
         world_size=1,
         per_gpu_capacities=None,
+        staged=False,
     ):
         """Use admitted workers, or size one rank's pool from its host and device resources."""
         if compile_threads is not None and (type(compile_threads) is not int or compile_threads < 1):
@@ -1410,6 +1613,7 @@ class CompilePool:
                     headroom_bytes=headroom_bytes,
                     options=options,
                     compile_workers=compile_workers,
+                    staged=staged,
                     **({"compile_gpus": ()} if effective_gpus == () else {}),
                 )
                 workers, compile_threads = _admit_local_pool_budget(
@@ -1435,6 +1639,7 @@ class CompilePool:
                 limit=limit,
                 rank=rank,
                 world_size=world_size,
+                staged=staged,
             )
             workers, compile_threads = _admit_local_pool_budget(
                 resources, options=options, jobs=jobs, compile_threads=compile_threads,
@@ -1516,6 +1721,54 @@ class CompilePool:
         self.workers = workers
         self.options = dict(options, compile_threads=_effective_compile_threads(compile_threads, options))
 
+
+    @classmethod
+    def plan_single_rank_batches(
+        cls,
+        device,
+        missing_items,
+        *,
+        headroom_bytes=0,
+        options=None,
+        compile_workers=None,
+        compile_gpus=None,
+    ):
+        """Size single-rank compilation batches, giving stage templates their smaller worker budget."""
+        if not missing_items:
+            return []
+        stage_units = [unit for unit in missing_items if unit.kind == "stage"]
+        forward_units = [unit for unit in missing_items if unit.kind != "stage"]
+        normalized_gpus = _normalize_compile_gpus(compile_gpus)
+        extra_kwargs = {} if normalized_gpus is None else {"compile_gpus": normalized_gpus}
+        resolved_options = _compile_options(options)
+        resources = compiler_resources(
+            device, headroom_bytes=headroom_bytes, options=resolved_options,
+            compile_workers=compile_workers, staged=not forward_units, **extra_kwargs,
+        )
+        per_gpu_capacities = resources.per_gpu_capacities
+
+        def _make_batch(units, batch_res):
+            workers, threads = _admit_local_pool_budget(
+                batch_res, options=resolved_options, jobs=len(units), compile_threads=None,
+            )
+            batch = _SingleRankBatch((units, workers, per_gpu_capacities))
+            batch.compile_threads = threads
+            return batch
+
+        if not forward_units:
+            return [_make_batch(stage_units, resources)]
+        if not stage_units:
+            return [_make_batch(forward_units, resources)]
+        combined_workers = allocate_workers([resources], [len(missing_items)], ["local"])[0]
+        staged_resources = resources.for_staged()
+        stage_workers = allocate_workers([staged_resources], [len(stage_units)], ["local"])[0]
+        if stage_workers > combined_workers:
+            return [
+                _make_batch(stage_units, staged_resources),
+                _make_batch(forward_units, resources),
+            ]
+        return [_make_batch(missing_items, resources)]
+
     @staticmethod
     def compile_payload(forward, *, example_args=None, isolate_outputs=False):
         from .aot import _StageCompilePayload
@@ -1544,6 +1797,12 @@ class CompilePool:
 
         if self.pool is None:
             runtime_patches.apply()
+            in_process_tight = (
+                self._helper_plan is None
+                and self.workers == 1
+                and _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
+                and torch.cuda.get_device_properties(self.device).is_integrated
+            )
             if self._helper_plan is not None:
                 self.pool = _MultiGPUCompilePool(
                     self.device,
@@ -1551,6 +1810,12 @@ class CompilePool:
                     self._padding_pool,
                     expected_hardware=self._expected_hardware,
                 )
+            elif in_process_tight:
+                # Reuse the parent CUDA primary context on tight unified-memory GPUs so a
+                # child process does not fail cuDevicePrimaryCtxRetain under high resident load.
+                # Use a daemon serial executor rather than ThreadPoolExecutor so abandoning a
+                # wedged compile in _CompilationHeartbeat.close_compiler never hangs atexit.
+                self.pool = _DaemonSerialExecutor()
             elif os.name == "nt":
                 self.pool = ProcessPoolExecutor(self.workers, mp_context=multiprocessing.get_context("spawn"))
             else:
@@ -1563,13 +1828,30 @@ class CompilePool:
                 torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
                 sm_budget,
             )
-        return self.pool.submit(_compile_forward, payload, self.device, self.options, str(path),
-                                torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
-                                sm_budget)
+        if isinstance(self.pool, _DaemonSerialExecutor):
+            return self.pool.submit(
+                _compile_forward, payload, self.device, self.options, str(path),
+                torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
+                sm_budget, None, True,
+            )
+        return self.pool.submit(
+            _compile_forward, payload, self.device, self.options, str(path),
+            torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
+            sm_budget,
+        )
 
     def __enter__(self):
         return self
 
     def __exit__(self, kind, value, traceback):
-        if self.pool is not None:
-            self.pool.shutdown()
+        pool = self.pool
+        if pool is not None:
+            self.pool = None
+            if isinstance(pool, _DaemonSerialExecutor):
+                # Cancel unstarted queued futures on every exit because ExitStack.close() in
+                # _CompilationHeartbeat.close_compiler passes kind=None on peer-abort teardown too.
+                # An active in-process compile thread cannot be preempted mid-forward, so normal
+                # exit joins it while a timed-out close_compiler can abandon the daemon thread.
+                pool.shutdown(wait=True, cancel_futures=True)
+            else:
+                pool.shutdown()

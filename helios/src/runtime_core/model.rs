@@ -779,6 +779,10 @@ impl LoadCatalog {
             ),
             None => false,
         };
+        let dedicated_transcription = serving
+            .model_contract
+            .as_ref()
+            .is_some_and(crate::core::schema::is_dedicated_transcription_contract);
         let mut server_config = protobuf::serving_contract(
             serving,
             cores
@@ -798,6 +802,7 @@ impl LoadCatalog {
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
             zero_kv,
+            dedicated_transcription,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
@@ -2742,6 +2747,7 @@ impl NativeModel {
                         stage_progress,
                         slots,
                         planned.offload_host,
+                        planned.integrated_memory,
                         planned.max_sequence_pages,
                     )?;
                     Ok(ControlFlow::Break(PreparedRuntime {
@@ -3415,6 +3421,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        integrated: Option<u64>,
         max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
@@ -3453,7 +3460,6 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let integrated = self.ranks.iter().any(|rank| rank.is_unified());
         struct PhaseScanObserver(crate::startup::PhaseReporter);
         impl crate::offload::ScanObserver for PhaseScanObserver {
             fn start(&self, label: &str, total: usize) {
@@ -4325,7 +4331,9 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)).unwrap();
+                model
+                    .prepare_offload(&options, &progress, 1, None, None, Some(NonZeroU64::MIN))
+                    .unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -4336,8 +4344,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)) }.unwrap_err();
+        let error = unsafe {
+            model.prepare_offload(&options, &progress, 1, None, None, Some(NonZeroU64::MIN))
+        }
+        .unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
@@ -6370,6 +6380,7 @@ mod identity_tests {
                 speech: None,
                 reasoning_effort: None,
                 encode: None,
+                transcription: None,
             },
             iteration_bounds: None,
             core_parameters: Vec::new(),

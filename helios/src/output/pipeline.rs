@@ -1843,6 +1843,7 @@ mod tests {
             speech: None,
             reasoning_effort: None,
             encode: None,
+            transcription: None,
         };
         let config = OutputConfig {
             syntax,
@@ -1923,6 +1924,7 @@ mod tests {
             speech: None,
             reasoning_effort: None,
             encode: None,
+            transcription: None,
         };
         // Neither `<multi_think>` nor `</multi_think>` is a single-token control.
         let config = OutputConfig {

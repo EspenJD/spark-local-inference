@@ -93,11 +93,13 @@ def _install_fake_cuda_sm_driver(
     return _fake_limit_active_sm_count, recorded_limits
 
 
-def _fake_core_storage(*, device=0, worker_sm_count=0):
+def _fake_core_storage(monkeypatch, *, device=0, worker_sm_count=0):
     storage = object.__new__(CoreStorage)
     storage.device = device
     storage.worker_sm_count = worker_sm_count
-    storage._scope = nullcontext()
+    storage.pool = object()
+    storage._active_scopes = []
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda pool, device=None: nullcontext())
     storage.numeric_storage = nullcontext()
     storage._device_constant_allocator_cm = lambda: None
     storage._persistent_arena = None
@@ -133,7 +135,7 @@ def test_core_storage_sm_budget_matrix_gb10_alignment(
         min_sm_partition_size=2,
         sm_coscheduled_alignment=2,
     )
-    storage = _fake_core_storage(device=0, worker_sm_count=worker_sm_count)
+    storage = _fake_core_storage(monkeypatch, device=0, worker_sm_count=worker_sm_count)
     expected_reserved = expected_worker + expected_codec
     expected_effective = total_sms - expected_reserved
 
@@ -196,7 +198,7 @@ def test_core_storage_sm_budget_matrix_8sm_alignment(
         sm_coscheduled_alignment=8,
         driver_version=13010 if structured_split else 13000,
     )
-    storage = _fake_core_storage(device=0, worker_sm_count=worker_sm_count)
+    storage = _fake_core_storage(monkeypatch, device=0, worker_sm_count=worker_sm_count)
     expected_reserved = expected_worker + expected_codec
     remaining = total_sms - expected_reserved
     expected_target = remaining if structured_split else (remaining // 8) * 8
@@ -295,12 +297,12 @@ def test_core_storage_worker_sm_budget_propagates_to_forward_cache_and_compile_p
     # 48-SM with 8-SM alignment yields distinct effective SM counts:
     # worker=0/codec=off -> 48, worker=8/codec=off -> 40, worker=8/codec=on -> 32.
     with export_options(tmp_path, reserve_kv_codec_sms=False):
-        with _fake_core_storage(device=0, worker_sm_count=0):
+        with _fake_core_storage(monkeypatch, device=0, worker_sm_count=0):
             fc_uncapped = aot.ForwardCache(namespace={"k": "v"}, device="cuda:0", root=tmp_path)
-        with _fake_core_storage(device=0, worker_sm_count=8):
+        with _fake_core_storage(monkeypatch, device=0, worker_sm_count=8):
             fc_worker_only = aot.ForwardCache(namespace={"k": "v"}, device="cuda:0", root=tmp_path)
     with export_options(tmp_path, reserve_kv_codec_sms=True):
-        with _fake_core_storage(device=0, worker_sm_count=8):
+        with _fake_core_storage(monkeypatch, device=0, worker_sm_count=8):
             fc_worker_and_codec = aot.ForwardCache(
                 namespace={"k": "v"}, device="cuda:0", root=tmp_path
             )
@@ -332,11 +334,11 @@ def test_core_storage_worker_sm_budget_propagates_to_forward_cache_and_compile_p
     monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", _FakeExecutor)
 
     with export_options(tmp_path, reserve_kv_codec_sms=False):
-        with _fake_core_storage(device=0, worker_sm_count=8):
+        with _fake_core_storage(monkeypatch, device=0, worker_sm_count=8):
             with compile_pool.CompilePool("cuda:0", workers=1) as pool:
                 pool.submit(SimpleNamespace(), tmp_path / "worker_only.bin")
     with export_options(tmp_path, reserve_kv_codec_sms=True):
-        with _fake_core_storage(device=0, worker_sm_count=8):
+        with _fake_core_storage(monkeypatch, device=0, worker_sm_count=8):
             with compile_pool.CompilePool("cuda:0", workers=1) as pool:
                 pool.submit(SimpleNamespace(), tmp_path / "worker_and_codec.bin")
 
@@ -462,7 +464,7 @@ def test_edge_cases_non_cuda_small_sm_already_capped_and_validation(monkeypatch,
         with pytest.raises(ValueError, match="persistent worker SM count"):
             CoreStorage(worker_sm_count=bad_worker)
 
-    bad_storage = _fake_core_storage(device=0, worker_sm_count=-2)
+    bad_storage = _fake_core_storage(monkeypatch, device=0, worker_sm_count=-2)
     with pytest.raises(ValueError, match="persistent worker SM count"):
         bad_storage._codec_sm_budget_cm()
 

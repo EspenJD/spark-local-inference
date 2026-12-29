@@ -230,6 +230,7 @@ impl<T> ZeroKvSleepHandles<T> {
             reclaimed_bytes,
             kept_mapped_bytes,
             host_backup_bytes,
+            warm_sleep_prefixes: 0,
         });
         transition.commit(SLEEP_PHASE_SLEEPING);
         super::runtime::SleepReport {
@@ -239,6 +240,7 @@ impl<T> ZeroKvSleepHandles<T> {
             host_backup_bytes,
             evicted_checkpoints: 0,
             evicted_pages: 0,
+            warm_preserved_checkpoints: 0,
         }
     }
 
@@ -260,6 +262,7 @@ impl<T> ZeroKvSleepHandles<T> {
                     host_backup_bytes: status.host_backup_bytes,
                     evicted_checkpoints: 0,
                     evicted_pages: 0,
+                    warm_preserved_checkpoints: 0,
                 });
             }
             if current == SleepLevel::Level2 && level == SleepLevel::Level1 {
@@ -375,7 +378,11 @@ impl<T> ZeroKvSleepHandles<T> {
     ) -> Result<super::runtime::WakeReport> {
         let controller = require_sleep_controller(&self.sleep_controller)?;
         let Some(current_level) = self.sleeping_level() else {
-            return Ok(super::runtime::WakeReport { restored_bytes: 0 });
+            return Ok(super::runtime::WakeReport {
+                restored_bytes: 0,
+                progressive: None,
+                warm_preserved_checkpoints: 0,
+            });
         };
         super::runtime::check_async_transfers_fatal_only(&self.metrics)?;
         if controller.defers_wake_tuning() != executor.coordinates_wake_tuning() {
@@ -427,7 +434,11 @@ impl<T> ZeroKvSleepHandles<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .accepting = true;
-        Ok(super::runtime::WakeReport { restored_bytes })
+        Ok(super::runtime::WakeReport {
+            restored_bytes,
+            progressive: None,
+            warm_preserved_checkpoints: 0,
+        })
     }
 
     pub(crate) fn finish_admin_reply<R: Clone>(

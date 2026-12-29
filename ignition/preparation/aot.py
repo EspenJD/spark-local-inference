@@ -17,10 +17,11 @@ import time
 import warnings
 import zipfile
 import zlib
+from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, wait
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
@@ -37,6 +38,8 @@ from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, tr
 
 from ignition import runtime_patches
 
+from . import host_memory
+
 from .compilation import (DEFAULT_CACHE_ROOT, _INVOCATIONS, _OPTIONS, _Invocation, _artifact_kernel_table,
                           _byte_storage, _compile_options, _storage_region, _lower_storage, _compiler_recursion)
 from .device_binding import (_filter_static_autotuners, _needs_relocate_or_freeze,
@@ -50,6 +53,8 @@ _DEFERRED_BINDINGS = ContextVar("flare_deferred_bindings", default=False)
 _CHECK_BINDINGS = ContextVar("flare_check_bindings", default=False)
 _CHECK_ONLY = ContextVar("flare_check_only_load", default=False)
 _RETAIN_SERIALIZED = ContextVar("flare_retain_serialized_inductor", default=True)
+_DEFER_STAGE_RELEASE = ContextVar("flare_defer_stage_release", default=False)
+_STREAMED_STAGE_CACHE_LIMIT = 32
 
 _NON_EXECUTION_B12X_ENV = frozenset({
     "B12X_COLLECTIVE_BARRIER_TIMEOUT",
@@ -911,6 +916,120 @@ class _CapturedForwardResources:
         raise RuntimeError("captured forward no longer supports Python execution")
 
 
+# Budget and per-entry estimate for retaining stripped C++ GuardManagers across
+# streamed warmup -> capture. Measured at ~1.57 MiB RSS per ~26.5 MiB compiled
+# forward on GB10; capped at 512 MiB and disabled when host/unified memory
+# headroom is tight or on small integrated (<= 16 GiB) systems.
+_DEFERRED_GUARD_BUDGET_BYTES = 512 << 20
+_DEFERRED_GUARD_ESTIMATE_BYTES = 2 << 20
+_DEFERRED_GUARD_EXTRA_HEADROOM_BYTES = 4 << 30
+
+
+def _strip_guard_manager(guards):
+    """Release Dynamo diff-tree and debug guard lists while preserving root C++ checks."""
+    guards.diff_guard_root = None
+    guards.diff_guard_sources.clear()
+    guards.code_parts.clear()
+    guards.verbose_code_parts = None
+
+
+def _guards_state_digest(guards_state: bytes | bytearray) -> bytes:
+    return hashlib.blake2b(guards_state, digest_size=16).digest()
+
+
+def _can_retain_deferred_guards(device, *, retained_bytes: int, headroom_bytes: int = 0) -> bool:
+    if retained_bytes >= _DEFERRED_GUARD_BUDGET_BYTES:
+        return False
+    available = host_memory.available_bytes()
+    dev = torch.device(device)
+    is_integrated = False
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            props = torch.cuda.get_device_properties(dev)
+            if props.is_integrated:
+                is_integrated = True
+                free, total = host_memory.device_memory_info(dev)
+                if host_memory.is_small_integrated_memory(total):
+                    return False
+                available = min(available, free)
+        except (RuntimeError, OSError):
+            return False
+    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if is_integrated else 0)
+    return available > headroom + _DEFERRED_GUARD_EXTRA_HEADROOM_BYTES
+
+
+def _extract_reusable_guard_manager(bound):
+    """Detach and strip a standalone GuardManager without retaining compiled_fn or Inductor state."""
+    artifact = getattr(bound, "artifact", None)
+    state = getattr(artifact, "_artifacts", None)
+    fn = getattr(artifact, "fn", None)
+    if state is None or fn is None:
+        return None, None
+    guards = getattr(state, "guard_manager", None)
+    guards_state = getattr(state, "guards_state", None)
+    backend_id = getattr(state, "backend_id", None)
+    if (
+        guards is None
+        or not isinstance(guards_state, (bytes, bytearray))
+        or getattr(guards, "cache_entry", None) is not None
+        or getattr(guards, "extra_state", None) is not None
+        or not isinstance(backend_id, str)
+    ):
+        return None, None
+    digest = _guards_state_digest(guards_state)
+    _strip_guard_manager(guards)
+    # GuardManager's captured f_globals dict maps backend_id -> StorageBackend;
+    # pop that entry so deferring releases the compiled backend and CUDA modules.
+    fn_globals = getattr(fn, "__globals__", None)
+    if isinstance(fn_globals, dict):
+        fn_globals.pop(backend_id, None)
+    return guards, digest
+
+
+def _retain_deferred_guard_manager(bound, device, *, retained_bytes: int, headroom_bytes: int = 0):
+    """Retain a stripped GuardManager if within budget and headroom; return `(gm, digest, new_retained_bytes)`."""
+    if not _can_retain_deferred_guards(device, retained_bytes=retained_bytes, headroom_bytes=headroom_bytes):
+        return None, None, retained_bytes
+    gm, digest = _extract_reusable_guard_manager(bound)
+    if gm is None:
+        return None, None, retained_bytes
+    return gm, digest, retained_bytes + _DEFERRED_GUARD_ESTIMATE_BYTES
+
+
+@contextmanager
+def _reuse_guard_manager(guard_manager, guards_state_digest):
+    """Short-circuit GuardManager deserialization inside `load_compiled_function` on digest match."""
+    from torch._dynamo import package
+
+    sentinel = object()
+    state = {"reused": False}
+    with _GUARD_LOCK:
+        original_load_state = package.load_guards_state
+        original_load_manager = package.load_guard_manager
+
+        def load_guards_state(raw_state):
+            if (
+                isinstance(raw_state, (bytes, bytearray))
+                and _guards_state_digest(raw_state) == guards_state_digest
+            ):
+                return sentinel
+            return original_load_state(raw_state)
+
+        def load_guard_manager(guards_state, *args, **kwargs):
+            if guards_state is sentinel:
+                state["reused"] = True
+                return guard_manager
+            return original_load_manager(guards_state, *args, **kwargs)
+
+        package.load_guards_state = load_guards_state
+        package.load_guard_manager = load_guard_manager
+        try:
+            yield state
+        finally:
+            package.load_guard_manager = original_load_manager
+            package.load_guards_state = original_load_state
+
+
 @dataclass
 class BoundForward:
     artifact: object
@@ -1001,15 +1120,13 @@ class BoundForward:
                     setattr(owner, field, value)
             pending.append(getattr(owner, "__wrapped__", None))
         # Standalone execution checks the full root, without Dynamo's diff tree or debug lists.
-        guards.diff_guard_root = None
-        guards.diff_guard_sources.clear()
-        guards.code_parts.clear()
-        guards.verbose_code_parts = None
+        _strip_guard_manager(guards)
         wrapper = _GuardedStageCall if params == ("forward", "args") else _GuardedForwardCall
         self.artifact = wrapper(self.artifact.fn, guards, backend)
         return released
 
     def _retire_artifact(self) -> bool:
+        """Release Python guards and backend compilation metadata without running host GC."""
         if not isinstance(self.artifact, (_GuardedForwardCall, _GuardedStageCall)):
             return False
         backend = self.artifact.backend
@@ -1027,6 +1144,205 @@ class BoundForward:
             # to generation 2 under low host RAM unless guarded against heavy VmSwap on
             # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
             release_unused(generation=1)
+
+
+def _retire_stage_bound(bound):
+    retire_artifact = getattr(bound, "_retire_artifact", None)
+    if retire_artifact is not None:
+        return retire_artifact()
+    bound.retire_after_capture()
+    return False
+
+
+class _StageTemplateCache:
+    """Bounded liveness-aware LRU cache for live stage templates under streamed preparation.
+
+    Retains stage templates that recur in later forwards of the same ordered pass so
+    sibling staged forwards avoid repeated disk deserialization and non-publisher ranks
+    keep frozen in-memory templates until all ranks finish warming. Entries drop as soon
+    as their final scheduled consumer finishes, and exceeding ``max_entries`` evicts the
+    least recently used entry not active in the current forward.
+    """
+
+    def __init__(self, last_use, *, max_entries=_STREAMED_STAGE_CACHE_LIMIT, on_evict=None,
+                 release_on_clear=False):
+        self._last_use = dict(last_use)
+        self._max_entries = max(0, int(max_entries))
+        self._on_evict = on_evict
+        self._release_on_clear = bool(release_on_clear)
+        self._entries = OrderedDict()
+        self._retained_ids = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self.clear() and self._release_on_clear:
+            release_unused(generation=0)
+        return False
+
+    @property
+    def retained_ids(self):
+        return self._retained_ids.keys()
+
+    def is_retained(self, bound):
+        return id(bound) in self._retained_ids
+
+    def should_retain(self, key, step):
+        return self._max_entries > 0 and step is not None and self._last_use.get(key, -1) > step
+
+    def get(self, key):
+        bound = self._entries.get(key)
+        if bound is not None:
+            self._entries.move_to_end(key)
+        return bound
+
+    def _pop_entry(self, key):
+        bound = self._entries.pop(key)
+        count = self._retained_ids.get(id(bound), 0) - 1
+        if count <= 0:
+            self._retained_ids.pop(id(bound), None)
+        else:
+            self._retained_ids[id(bound)] = count
+        return bound
+
+    def _evict_key(self, key):
+        bound = self._pop_entry(key)
+        if self._on_evict is not None:
+            self._on_evict(bound)
+        return True
+
+    def put(self, key, bound, *, step, protected=()):
+        if not self.should_retain(key, step):
+            return False
+        evicted_any = False
+        if key in self._entries:
+            if self._entries[key] is bound:
+                self._entries.move_to_end(key)
+                return False
+            evicted_any = self._evict_key(key) or evicted_any
+        self._entries[key] = bound
+        self._retained_ids[id(bound)] = self._retained_ids.get(id(bound), 0) + 1
+        if len(self._entries) > self._max_entries:
+            for candidate in tuple(self._entries):
+                if len(self._entries) <= self._max_entries:
+                    break
+                if candidate == key or candidate in protected:
+                    continue
+                evicted_any = self._evict_key(candidate) or evicted_any
+        return evicted_any
+
+    def discard(self, key):
+        if key in self._entries:
+            return self._evict_key(key)
+        return False
+
+    def evict_finished(self, step):
+        evicted_any = False
+        for key in tuple(self._entries):
+            if self._last_use.get(key, -1) <= step:
+                evicted_any = self._evict_key(key) or evicted_any
+        while len(self._entries) > self._max_entries:
+            evicted_any = self._evict_key(next(iter(self._entries))) or evicted_any
+        return evicted_any
+
+    def pop_finished(self, step):
+        popped = []
+        for key in tuple(self._entries):
+            if self._last_use.get(key, -1) <= step:
+                popped.append(self._pop_entry(key))
+        while len(self._entries) > self._max_entries:
+            popped.append(self._pop_entry(next(iter(self._entries))))
+        return popped
+
+    def clear(self):
+        evicted_any = False
+        while self._entries:
+            evicted_any = self._evict_key(next(iter(self._entries))) or evicted_any
+        return evicted_any
+
+
+def _validate_stage_entries(artifact, stages, *, required=False, before_run=None, deferred_specs=False):
+    """Validate every stage instance in ``stages`` against ``artifact`` guards and storage bindings."""
+    entries = [(None, item) if isinstance(item, CompiledStage) else item for item in stages]
+    any_spec = any(
+        isinstance(arg, StageTensorSpec)
+        for _, stage_item in entries
+        if stage_item.example_args is not None
+        for arg in stage_item.example_args
+    )
+    # Strict loads with StageTensorSpec skip synthetic FakeTensor checks here; real execution
+    # in warm_composite and graph capture validates every stage instance against real carry tensors.
+    if any_spec and not deferred_specs:
+        return True
+    if isinstance(artifact, _CapturedForwardResources):
+        raise RuntimeError("captured forward no longer supports Python execution")
+    guarded_wrapper = isinstance(artifact, (_GuardedForwardCall, _GuardedStageCall))
+    fake_mode = torch._subclasses.FakeTensorMode() if any_spec else None
+    seen_before_run = set()
+    for fwd_name, stage_item in entries:
+        if before_run is not None:
+            if fwd_name is None:
+                if None not in seen_before_run:
+                    before_run()
+                    seen_before_run.add(None)
+            elif fwd_name not in seen_before_run:
+                before_run(fwd_name)
+                seen_before_run.add(fwd_name)
+        if stage_item.example_args is None:
+            if not guarded_wrapper and not artifact.guard_check(stage_item.forward):
+                if required:
+                    reason = artifact._artifacts.guard_manager.check_verbose(
+                        artifact.prepare_f_locals(stage_item.forward))
+                    raise BindingMismatch(
+                        f"stage {stage_item.key!r} does not match compiled guards: {reason}")
+                return False
+            token = _CHECK_BINDINGS.set(True)
+            try:
+                artifact(stage_item.forward)
+            except _BindingsChecked:
+                pass
+            except BindingMismatch:
+                if required:
+                    raise
+                return False
+            finally:
+                _CHECK_BINDINGS.reset(token)
+        else:
+            args = tuple(
+                arg.to_fake(fake_mode) if isinstance(arg, StageTensorSpec) else arg
+                for arg in stage_item.example_args
+            )
+            if not any_spec:
+                args = _rebase_carry(args)
+            if not guarded_wrapper and not artifact.guard_check(stage_item.forward, args):
+                if required:
+                    reason = artifact._artifacts.guard_manager.check_verbose(
+                        artifact.prepare_f_locals(stage_item.forward, args))
+                    raise BindingMismatch(
+                        f"stage {stage_item.key!r} does not match compiled guards: {reason}")
+                return False
+            token = _CHECK_BINDINGS.set(True)
+            try:
+                artifact(stage_item.forward, args)
+            except _BindingsChecked:
+                pass
+            except BindingMismatch:
+                if required:
+                    raise
+                return False
+            finally:
+                _CHECK_BINDINGS.reset(token)
+    return True
+
+
+def _validate_reused_stage(bound, stages, *, before_run=None):
+    """Validate a live cached stage template against a subsequent composite forward's stages."""
+    artifact = getattr(bound, "artifact", None)
+    if isinstance(artifact, _CapturedForwardResources):
+        raise RuntimeError("captured forward no longer supports Python execution")
+    if isinstance(artifact, (_GuardedForwardCall, _GuardedStageCall)) or hasattr(artifact, "guard_check"):
+        _validate_stage_entries(artifact, stages, required=True, before_run=before_run, deferred_specs=False)
 
 
 _CACHING_ALLOCATOR_SMALL_SIZE = 1 << 20
@@ -1190,14 +1506,49 @@ class CompiledCompositeForward:
             released += bound.prepare_capture()
         return released
 
-    def retire_after_capture(self):
-        retired = False
+    def _retire_after_capture(self, *, keep_bound_ids=None):
+        retired_any = False
         for bound in self.templates.values():
-            if bound._retire_artifact():
-                retired = True
+            if keep_bound_ids is not None and id(bound) in keep_bound_ids:
+                continue
+            retired_any = _retire_stage_bound(bound) or retired_any
         self.stages = ()
-        if retired:
+        return retired_any
+
+    def retire_after_capture(self, *, keep_bound_ids=None):
+        if self._retire_after_capture(keep_bound_ids=keep_bound_ids):
             release_unused(generation=1)
+
+
+def _capture_stage_template_cache(ordered_names, compiled):
+    """Build a bounded liveness-aware template cache across deferred staged captures."""
+    stage_last_use = {}
+    for index, name in enumerate(ordered_names):
+        forward = compiled.get(name)
+        if isinstance(forward, DeferredCompositeForward):
+            for tkey, path in forward.template_paths:
+                stage_last_use[(tkey, Path(path))] = index
+    if not stage_last_use:
+        return None
+    return _StageTemplateCache(
+        stage_last_use,
+        max_entries=_STREAMED_STAGE_CACHE_LIMIT,
+        on_evict=_retire_stage_bound,
+        release_on_clear=True,
+    )
+
+
+def _retire_composite_after_capture(composite, *, stage_cache=None, step=None):
+    """Retire a captured forward while keeping stage templates still needed by later graphs."""
+    if stage_cache is None or not isinstance(composite, CompiledCompositeForward):
+        composite.retire_after_capture()
+        return
+    dropped = stage_cache.pop_finished(step)
+    retired_any = composite._retire_after_capture(keep_bound_ids=stage_cache.retained_ids)
+    for bound in dropped:
+        retired_any = _retire_stage_bound(bound) or retired_any
+    if retired_any:
+        release_unused(generation=1)
 
 
 @dataclass
@@ -1211,15 +1562,25 @@ class DeferredCompiledForward:
     capture_allocation_sizes: tuple[int, ...]
     before_run: object = None
     execution_identity: str | None = None
+    _guard_manager: object = dataclass_field(default=None, repr=False, compare=False)
+    _guards_state_digest: bytes | None = dataclass_field(default=None, repr=False, compare=False)
 
     def prepare_capture(self):
         return 0
 
     def materialize_for_capture(self):
+        guard_manager = self._guard_manager
+        guards_state_digest = self._guards_state_digest
+        self._guard_manager = None
+        self._guards_state_digest = None
+        load_kwargs = {"required": True, "before_run": self.before_run}
+        if guard_manager is not None and guards_state_digest is not None:
+            load_kwargs["guard_manager"] = guard_manager
+            load_kwargs["guards_state_digest"] = guards_state_digest
         token = _RETAIN_SERIALIZED.set(False)
         try:
             with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
-                bound = self.cache._load(self.owner, self.path, required=True, before_run=self.before_run)
+                bound = self.cache._load(self.owner, self.path, **load_kwargs)
         finally:
             _RETAIN_SERIALIZED.reset(token)
         bound.cache_hit = self.cache_hit
@@ -1246,7 +1607,7 @@ class DeferredCompositeForward:
     def prepare_capture(self):
         return 0
 
-    def materialize_for_capture(self):
+    def materialize_for_capture(self, *, template_cache=None, step=None):
         stages = _forward_stages(self.owner)
         if not stages:
             raise RuntimeError("staged forward returned no stages during capture materialization")
@@ -1254,23 +1615,47 @@ class DeferredCompositeForward:
         for stage in stages:
             grouped.setdefault(stage.template_key, []).append(stage)
         path_map = dict(self.template_paths)
+        needed_keys = set()
+        for tkey in grouped:
+            path = path_map.get(tkey)
+            if path is None:
+                raise RuntimeError(
+                    f"staged forward {self.owner!r} requested stage template {tkey!r} "
+                    "absent from deferred cache paths"
+                )
+            needed_keys.add((tkey, Path(path)))
         templates = {}
+        newly_loaded = []
+        loaded_any = False
+        evicted_any = False
         token = _RETAIN_SERIALIZED.set(False)
+        defer_token = _DEFER_STAGE_RELEASE.set(True)
         try:
             with _guard_code_cache(self.cache.root / 'guards'), torch._inductor.config.patch(compile_threads=1):
                 for tkey, group_stages in grouped.items():
-                    path = path_map.get(tkey)
-                    if path is None:
-                        raise RuntimeError(
-                            f"staged forward {self.owner!r} requested stage template {tkey!r} "
-                            "absent from deferred cache paths"
-                        )
-                    bound = self.cache._load_stage(group_stages, path, required=True,
-                                                   before_run=self.before_run)
-                    bound.prepare_capture()
+                    path = path_map[tkey]
+                    cache_key = (tkey, Path(path))
+                    bound = template_cache.get(cache_key) if template_cache is not None else None
+                    if bound is not None:
+                        _validate_reused_stage(bound, group_stages, before_run=self.before_run)
+                    else:
+                        bound = self.cache._load_stage(group_stages, path, required=True,
+                                                       before_run=self.before_run)
+                        loaded_any = True
+                        bound.prepare_capture()
+                        newly_loaded.append((cache_key, bound))
                     templates[tkey] = bound
+            if template_cache is not None:
+                for cache_key, bound in newly_loaded:
+                    if template_cache.should_retain(cache_key, step):
+                        evicted_any = template_cache.put(
+                            cache_key, bound, step=step, protected=needed_keys,
+                        ) or evicted_any
         finally:
+            _DEFER_STAGE_RELEASE.reset(defer_token)
             _RETAIN_SERIALIZED.reset(token)
+            if loaded_any or evicted_any:
+                release_unused(generation=0)
         return CompiledCompositeForward(
             owner=self.owner,
             stages=stages,
@@ -1633,10 +2018,12 @@ class ForwardCache:
         import flashinfer
         from torch._inductor.codecache import torch_key
 
+        from .compile_pool import _normalize_compile_gpus
+
         self.device = torch.device(device)
         self.headroom_bytes = headroom_bytes
         self.compile_workers = compile_workers
-        self.compile_gpus = compile_gpus
+        self.compile_gpus = _normalize_compile_gpus(compile_gpus)
         self.lock_gpu_clocks = lock_gpu_clocks
         self.options = MappingProxyType(_compile_options(options))
         from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
@@ -1899,49 +2286,75 @@ class ForwardCache:
             finally:
                 _CHECK_ONLY.reset(stage_check_token)
             if missing_items:
-                missing_items.sort(key=lambda unit: unit.priority)
-                compile_gpus = getattr(self, "compile_gpus", None)
-                pool_kwargs = {} if compile_gpus is None else {"compile_gpus": compile_gpus}
-                with CompilePool(self.device, headroom_bytes=self.headroom_bytes, options=self.options,
-                                 compile_workers=self.compile_workers, jobs=len(missing_items),
-                                 **pool_kwargs) as compiler:
-                    def finish():
-                        unit, bound, path = _completed(pending)
-                        try:
-                            with _guard_code_cache(self.root / 'guards'):
-                                if bound.pending is not None:
-                                    bound.pending.result()
-                                if unit.kind == "stage":
-                                    stage_paths[unit.target_key] = path
-                                else:
-                                    paths[unit.target_key] = path
-                        except Exception as error:
-                            raise RuntimeError(f"failed to prepare compiled {unit.kind} {unit.target_key}") from error
-                        stage.update(advance=1)
+                from .compile_pool import _normalize_compile_gpus
 
-                    for unit in missing_items:
-                        if unit.kind == "stage":
-                            rep_stage = unit.payload
-                            if rep_stage.example_args is not None or rep_stage.isolate_outputs:
-                                future = compiler.submit(
-                                    rep_stage.forward, unit.path,
-                                    example_args=rep_stage.example_args,
-                                    isolate_outputs=rep_stage.isolate_outputs,
+                missing_items.sort(key=lambda unit: unit.priority)
+                compile_gpus = _normalize_compile_gpus(getattr(self, "compile_gpus", None))
+                extra_gpu_kwargs = {} if compile_gpus is None else {"compile_gpus": compile_gpus}
+                batches = CompilePool.plan_single_rank_batches(
+                    self.device,
+                    missing_items,
+                    headroom_bytes=self.headroom_bytes,
+                    options=self.options,
+                    compile_workers=self.compile_workers,
+                    **extra_gpu_kwargs,
+                )
+                for batch in batches:
+                    batch_units, batch_workers, per_gpu_capacities = batch
+                    batch_threads = getattr(batch, "compile_threads", None)
+                    pool_kwargs = {
+                        "headroom_bytes": self.headroom_bytes,
+                        "options": self.options,
+                        "compile_workers": self.compile_workers,
+                        "jobs": len(batch_units),
+                        **extra_gpu_kwargs,
+                    }
+                    if batch_workers is not None:
+                        pool_kwargs["workers"] = batch_workers
+                    if batch_threads is not None:
+                        pool_kwargs["compile_threads"] = batch_threads
+                    if per_gpu_capacities is not None:
+                        pool_kwargs["per_gpu_capacities"] = per_gpu_capacities
+                    with CompilePool(self.device, **pool_kwargs) as compiler:
+                        def finish():
+                            unit, bound, path = _completed(pending)
+                            try:
+                                with _guard_code_cache(self.root / 'guards'):
+                                    if bound.pending is not None:
+                                        bound.pending.result()
+                                    if unit.kind == "stage":
+                                        stage_paths[unit.target_key] = path
+                                    else:
+                                        paths[unit.target_key] = path
+                            except Exception as error:
+                                raise RuntimeError(
+                                    f"failed to prepare compiled {unit.kind} {unit.target_key}"
+                                ) from error
+                            stage.update(advance=1)
+
+                        for unit in batch_units:
+                            if unit.kind == "stage":
+                                rep_stage = unit.payload
+                                if rep_stage.example_args is not None or rep_stage.isolate_outputs:
+                                    future = compiler.submit(
+                                        rep_stage.forward, unit.path,
+                                        example_args=rep_stage.example_args,
+                                        isolate_outputs=rep_stage.isolate_outputs,
+                                    )
+                                else:
+                                    future = compiler.submit(rep_stage.forward, unit.path)
+                                bound = BoundForward(
+                                    None, rep_stage.forward, False, future,
+                                    takes_args=rep_stage.example_args is not None,
                                 )
                             else:
-                                future = compiler.submit(rep_stage.forward, unit.path)
-                            bound = BoundForward(
-                                None, rep_stage.forward, False, future,
-                                takes_args=rep_stage.example_args is not None,
-                            )
-                        else:
-                            future = compiler.submit(unit.payload, unit.path)
-                            bound = BoundForward(None, unit.payload, False, future)
-                        pending.append((unit, bound, unit.path))
-                        if len(pending) >= compiler.workers:
+                                future = compiler.submit(unit.payload, unit.path)
+                                bound = BoundForward(None, unit.payload, False, future)
+                            pending.append((unit, bound, unit.path))
+                            if len(pending) >= compiler.workers:
+                                finish()
+                        while pending:
                             finish()
-                    while pending:
-                        finish()
         release_unused()
         if materialize is not None:
             materialize()
@@ -1962,8 +2375,25 @@ class ForwardCache:
             ordered_names = allocation_order(functions, sizes)
         else:
             ordered_names = tuple(functions)
-        with phase(progress, "Warm compiled forwards", total=len(functions)) as stage:
-            for name in ordered_names:
+        retained_guard_bytes = 0
+        stage_frozen = set()
+        stage_cache = None
+        if stream and stages_map:
+            stage_last_use = {}
+            for index, name in enumerate(ordered_names):
+                if name in stages_map:
+                    for stage_item in stages_map[name]:
+                        tkey = stage_item.template_key
+                        stage_last_use[(tkey, Path(stage_paths[tkey]))] = index
+            if stage_last_use:
+                stage_cache = _StageTemplateCache(
+                    stage_last_use,
+                    max_entries=_STREAMED_STAGE_CACHE_LIMIT,
+                    on_evict=selections.release,
+                )
+        stage_scope = nullcontext(None) if stage_cache is None else stage_cache
+        with stage_scope, phase(progress, "Warm compiled forwards", total=len(functions)) as stage:
+            for step, name in enumerate(ordered_names):
                 forward = functions[name]
                 call_before_run = None if before_run is None else (lambda name=name: before_run(name))
                 try:
@@ -1974,6 +2404,7 @@ class ForwardCache:
                                 stage_cached_hits=stage_cached_hits, stage_saved=stage_saved,
                                 composite_sizes=sizes[name], selections=selections, warmup=warmup,
                                 before_run=call_before_run, materialize=materialize, stream=stream,
+                                stage_cache=stage_cache, stage_frozen=stage_frozen, step=step,
                             )
                         else:
                             if name in loaded:
@@ -1993,6 +2424,12 @@ class ForwardCache:
                                                 selections=selections, warmup=warmup,
                                                 before_run=call_before_run)
                             if stream:
+                                gm, gm_digest, retained_guard_bytes = _retain_deferred_guard_manager(
+                                    warmed,
+                                    self.device,
+                                    retained_bytes=retained_guard_bytes,
+                                    headroom_bytes=self.headroom_bytes,
+                                )
                                 compiled[name] = DeferredCompiledForward(
                                     cache=self,
                                     owner=forward,
@@ -2001,9 +2438,11 @@ class ForwardCache:
                                     capture_allocation_sizes=warmed.capture_allocation_sizes,
                                     before_run=call_before_run,
                                     execution_identity=warmed.execution_identity,
+                                    _guard_manager=gm,
+                                    _guards_state_digest=gm_digest,
                                 )
                                 selections.release(warmed)
-                                del bound, warmed
+                                del bound, warmed, gm
                                 release_unused(generation=1)
                             else:
                                 warmed.prepare_capture()
@@ -2020,16 +2459,23 @@ class ForwardCache:
         return compiled
 
     def _warm_staged_single(self, name, forward, stages, *, stage_paths, stage_cached_hits, stage_saved,
-                            composite_sizes, selections, warmup, before_run, materialize, stream):
+                            composite_sizes, selections, warmup, before_run, materialize, stream,
+                            stage_cache=None, stage_frozen=None, step=None):
         grouped = {}
         for stage_item in stages:
             grouped.setdefault(stage_item.template_key, []).append(stage_item)
         template_paths = [(tkey, stage_paths[tkey]) for tkey in grouped]
+        needed_keys = {(tkey, Path(path)) for tkey, path in template_paths}
         recompiled = set()
+        if stage_frozen is None:
+            stage_frozen = set()
 
         def _recompile_stage(tkey):
             rep = grouped[tkey][0]
             path = stage_paths[tkey]
+            if stage_cache is not None:
+                stage_cache.discard((tkey, Path(path)))
+            stage_frozen.discard(tkey)
             path.parent.mkdir(parents=True, exist_ok=True)
             stage_options = dict(self.options)
             if rep.isolate_outputs and stage_options.get("memory_pool") == "combined":
@@ -2042,23 +2488,59 @@ class ForwardCache:
 
         while True:
             templates = {}
+            reused_tkeys = set()
+            newly_loaded = []
             all_cached = True
-            for tkey, group_stages in grouped.items():
-                path = stage_paths[tkey]
-                cached = tkey in stage_cached_hits
-                all_cached = all_cached and cached
-                try:
-                    bound = self._load_stage(group_stages, path, required=True, before_run=before_run)
-                except BindingMismatch:
-                    if materialize is None or tkey in recompiled:
-                        raise
-                    _recompile_stage(tkey)
-                    bound = self._load_stage(group_stages, path, required=True, before_run=before_run)
-                    cached = False
-                    all_cached = False
-                bound.cache_hit = cached
-                selections.register(bound)
-                templates[tkey] = bound
+            loaded_any = False
+            defer_token = _DEFER_STAGE_RELEASE.set(True)
+            try:
+                for tkey, group_stages in grouped.items():
+                    path = stage_paths[tkey]
+                    cache_key = (tkey, Path(path))
+                    cached = tkey in stage_cached_hits
+                    all_cached = all_cached and cached
+                    bound = stage_cache.get(cache_key) if stage_cache is not None else None
+                    if bound is not None:
+                        try:
+                            _validate_reused_stage(bound, group_stages, before_run=before_run)
+                        except BindingMismatch:
+                            if materialize is None or tkey in recompiled:
+                                raise
+                            _recompile_stage(tkey)
+                            bound = self._load_stage(group_stages, path, required=True, before_run=before_run)
+                            loaded_any = True
+                            cached = False
+                            all_cached = False
+                            bound.cache_hit = cached
+                            selections.register(bound)
+                            newly_loaded.append(bound)
+                        else:
+                            bound.cache_hit = cached
+                            reused_tkeys.add(tkey)
+                    else:
+                        try:
+                            bound = self._load_stage(group_stages, path, required=True, before_run=before_run)
+                            loaded_any = True
+                        except BindingMismatch:
+                            if materialize is None or tkey in recompiled:
+                                raise
+                            _recompile_stage(tkey)
+                            bound = self._load_stage(group_stages, path, required=True, before_run=before_run)
+                            loaded_any = True
+                            cached = False
+                            all_cached = False
+                        bound.cache_hit = cached
+                        selections.register(bound)
+                        newly_loaded.append(bound)
+                    templates[tkey] = bound
+            except BaseException:
+                for bound in newly_loaded:
+                    selections.release(bound)
+                raise
+            finally:
+                _DEFER_STAGE_RELEASE.reset(defer_token)
+                if loaded_any:
+                    release_unused(generation=0)
             if recompiled:
                 composite_sizes = tuple(
                     size for tkey in grouped for size in templates[tkey].capture_allocation_sizes
@@ -2081,28 +2563,43 @@ class ForwardCache:
                 modified_ids = selections.warm_composite(unique_bounds, composite, warmup, before_run=before_run)
                 break
             except BindingMismatch as error:
-                for bound in unique_bounds:
+                for bound in newly_loaded:
                     selections.release(bound)
                 bad_tkey = getattr(error, "template_key", None)
                 if materialize is None or bad_tkey not in grouped or bad_tkey in recompiled:
                     raise
                 _recompile_stage(bad_tkey)
-        for tkey, bound in templates.items():
-            path = stage_paths[tkey]
-            unchanged_frozen = (
-                (tkey in stage_cached_hits or tkey in stage_saved)
-                and id(bound) not in modified_ids
-                and getattr(bound.backend, "_tuning_frozen", False)
-            )
-            if unchanged_frozen:
-                selections.freeze(bound, update_serialized=False)
-            else:
-                selections.freeze(bound)
-                if tkey not in stage_saved:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    _save_compiled_function(bound.artifact, path)
-                    stage_saved.add(tkey)
-        composite.execution_identity = _composite_execution_identity(stages, templates)
+            except BaseException:
+                for bound in newly_loaded:
+                    selections.release(bound)
+                raise
+        try:
+            for tkey, bound in templates.items():
+                path = stage_paths[tkey]
+                already_frozen_in_cache = (
+                    tkey in reused_tkeys
+                    and tkey in stage_frozen
+                    and getattr(bound.backend, "_tuning_frozen", False)
+                )
+                unchanged_frozen = already_frozen_in_cache or (
+                    (tkey in stage_cached_hits or tkey in stage_saved)
+                    and id(bound) not in modified_ids
+                    and getattr(bound.backend, "_tuning_frozen", False)
+                )
+                if unchanged_frozen:
+                    selections.freeze(bound, update_serialized=False)
+                else:
+                    selections.freeze(bound)
+                    if tkey not in stage_saved:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        _save_compiled_function(bound.artifact, path)
+                        stage_saved.add(tkey)
+                stage_frozen.add(tkey)
+            composite.execution_identity = _composite_execution_identity(stages, templates)
+        except BaseException:
+            for bound in newly_loaded:
+                selections.release(bound)
+            raise
         if stream:
             result = DeferredCompositeForward(
                 cache=self,
@@ -2116,13 +2613,29 @@ class ForwardCache:
                 large_carry_allocation_bytes=large_carry_bytes,
                 single_segment_allocation_bytes=single_segment_bytes,
             )
-            for bound in unique_bounds:
-                selections.release(bound)
+            released_any = False
+            for tkey, bound in templates.items():
+                cache_key = (tkey, Path(stage_paths[tkey]))
+                if stage_cache is not None and stage_cache.is_retained(bound):
+                    continue
+                if stage_cache is not None and stage_cache.should_retain(cache_key, step):
+                    if hasattr(bound.backend, "_serialized_artifact"):
+                        bound.backend._serialized_artifact = None
+                    released_any = stage_cache.put(
+                        cache_key, bound, step=step, protected=needed_keys,
+                    ) or released_any
+                else:
+                    selections.release(bound)
+                    released_any = True
+            if stage_cache is not None:
+                released_any = stage_cache.evict_finished(step) or released_any
             templates.clear()
+            newly_loaded.clear()
             unique_bounds = None
             bound = None
             composite = None
-            release_unused(generation=1)
+            if released_any:
+                release_unused(generation=1)
             return result
         composite.prepare_capture()
         for bound in unique_bounds:
@@ -2277,188 +2790,234 @@ class ForwardCache:
                 helper_kwargs = {"compile_gpus": ()}
             else:
                 helper_kwargs = {}
+            stage_missing = [index for index in missing if work[index].kind == "stage"]
+            forward_missing = [index for index in missing if work[index].kind != "stage"]
             try:
                 resources = compiler_resources(self.device, headroom_bytes=self.headroom_bytes,
                     options=self.options, compile_workers=self.compile_workers, **helper_kwargs)
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
             demand = [None] * len(ranks)
-            dist.all_gather_object(demand, (len(missing), resources, error), group=group)
+            dist.all_gather_object(demand, (len(stage_missing), len(forward_missing), resources, error), group=group)
+            rank_batches = []
             try:
-                failures = [(rank, failure) for rank, (_, _, failure) in zip(ranks, demand) if failure is not None]
+                failures = [(rank, failure) for rank, (_, _, _, failure) in zip(ranks, demand) if failure is not None]
                 if failures:
                     raise RuntimeError(f"forward compiler resource collection failed: {failures}")
-                counts = [count for count, _, _ in demand]
-                all_resources = [res for _, res, _ in demand]
-                workers = allocate_workers(all_resources, counts, coordinator.hosts)
-                compile_threads = allocate_compile_threads(
-                    all_resources,
-                    workers,
-                    coordinator.hosts,
-                    max_threads=max_inner_compile_threads(_compile_options(self.options)),
-                )
-                status = f"{sum(workers)} compiler workers; per rank {workers}"
-                if any(count > 1 for count in compile_threads):
-                    status += f"; inner compile_threads {compile_threads}"
-                stage.update(status)
-                assigned = [[] for _ in ranks]
-                for host in dict.fromkeys(coordinator.hosts):
-                    members = [index for index, name in enumerate(coordinator.hosts) if name == host]
-                    if not any(counts[index] for index in members):
-                        continue
-                    local = _balance_compilations([counts[index] for index in members],
-                                                  [workers[index] for index in members])
-                    for borrower, forwards in zip(members, local):
-                        assigned[borrower] = [(members[owner], index) for owner, index in forwards]
-                if workers[share]:
-                    if use_compile_gpus:
-                        pool_helper_kwargs = {
-                            **helper_kwargs,
-                            "per_gpu_capacities": getattr(resources, "per_gpu_capacities", None),
-                        }
+                stage_counts = [count for count, _, _, _ in demand]
+                forward_counts = [count for _, count, _, _ in demand]
+                total_counts = [sc + fc for sc, fc in zip(stage_counts, forward_counts)]
+                all_resources = [res for _, _, res, _ in demand]
+                staged_resources = [res.for_staged() for res in all_resources]
+                if not any(total_counts):
+                    rank_batches.append((None, [], total_counts, [0] * len(ranks), all_resources))
+                elif not any(forward_counts):
+                    rank_batches.append((
+                        None, stage_missing, stage_counts,
+                        allocate_workers(staged_resources, stage_counts, coordinator.hosts),
+                        staged_resources,
+                    ))
+                elif not any(stage_counts):
+                    rank_batches.append((
+                        None, forward_missing, forward_counts,
+                        allocate_workers(all_resources, forward_counts, coordinator.hosts),
+                        all_resources,
+                    ))
+                else:
+                    combined_workers = allocate_workers(all_resources, total_counts, coordinator.hosts)
+                    stage_workers = allocate_workers(staged_resources, stage_counts, coordinator.hosts)
+                    if any(sw > cw for sw, cw in zip(stage_workers, combined_workers)):
+                        forward_workers = allocate_workers(all_resources, forward_counts, coordinator.hosts)
+                        rank_batches.append(("staged templates", stage_missing, stage_counts, stage_workers, staged_resources))
+                        rank_batches.append(("complete forwards", forward_missing, forward_counts, forward_workers, all_resources))
                     else:
-                        pool_helper_kwargs = helper_kwargs
-                    compiler = compiler_scope.enter_context(CompilePool(
-                        self.device, options=self.options, workers=workers[share],
-                        compile_threads=compile_threads[share], **pool_helper_kwargs))
-                loans = [(borrower, missing[index]) for borrower, forwards in enumerate(assigned)
-                         for owner, index in forwards if owner == share and borrower != share]
-                lent = {(work[index].item_key, work[index].variant) for _, index in loans}
-                from .forward_metadata import dumps
-
-                if loans:
-                    jobs = self.root / 'lent'
-                    jobs.mkdir(parents=True, exist_ok=True)
-                    for borrower, index in loans:
-                        unit = work[index]
-                        if unit.kind == "stage":
-                            rep_stage = unit.payload[0][1]
-                            path = self._stage_path(rep_stage)
-                            target = CompilePool.compile_payload(
-                                rep_stage.forward,
-                                example_args=rep_stage.example_args,
-                                isolate_outputs=rep_stage.isolate_outputs,
-                            )
-                        else:
-                            name, forward = unit.target_key, unit.payload
-                            path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
-                            target = forward
-                        job = jobs / f"{path.stem}.forward"
-                        _atomic_write_file(job, lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file))
-                        sent.append((borrower, str(job)))
-                        # The borrower compiles it before every rank gathers the outcome below.
-                        paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                        rank_batches.append((None, missing, total_counts, combined_workers, all_resources))
             except Exception as failure:
                 error = error or f"{type(failure).__name__}: {failure}"
-            mailed = [None] * len(ranks)
-            dist.all_gather_object(mailed, sent, group=group)
-            borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
-            heartbeat = _CompilationHeartbeat(group, len(ranks))
-            try:
-                try:
-                    if error is not None:
-                        raise RuntimeError(error)
-                    pending = []
+                rank_batches = [(None, [], [0] * len(ranks), [0] * len(ranks), None)]
 
-                    def finish():
-                        unit, bound, path = heartbeat.next_completed(pending)
-                        if bound.pending is not None:
-                            bound.pending.result()
-                        elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
-                            # Restored and bound to this rank's own forward already.
-                            selected[unit.item_key] = bound
-                        if unit is not None:
-                            # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
-                            paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
-                            stage.update(advance=1)
-
-                    for index in missing:
-                        heartbeat.poll()
-                        unit = work[index]
-                        if (unit.item_key, unit.variant) in lent:
-                            continue
-                        if unit.kind == "stage":
-                            rep_stage = unit.payload[0][1]
-                            path = self._stage_path(rep_stage)
-                            future = compiler.submit(
-                                rep_stage.forward,
-                                path,
-                                example_args=rep_stage.example_args,
-                                isolate_outputs=rep_stage.isolate_outputs,
-                            )
-                            bound = BoundForward(None, rep_stage.forward, False, future,
-                                                 takes_args=rep_stage.example_args is not None)
-                        else:
-                            name, forward = unit.target_key, unit.payload
-                            path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
-                            bound = BoundForward(None, forward, False, compiler.submit(forward, path))
-                        pending.append((unit, bound, path))
-                        if compiler is not None and len(pending) >= compiler.workers:
-                            finish()
-                    for index, unit in enumerate(work):
-                        heartbeat.poll()
-                        if index not in restored or (unit.item_key, unit.variant) in lent:
-                            continue
-                        bound, path = restored[index]
-                        if bound is None:
-                            paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
-                            stage.update(advance=1)
-                            continue
-                        pending.append((unit, bound, path))
-                        if compiler is not None and len(pending) >= compiler.workers:
-                            finish()
-                    for job in borrowed:
-                        heartbeat.poll()
-                        with open(job, 'rb') as file:
-                            payload, path = pickle.load(file)
-                        os.unlink(job)
-                        future = compiler.submit_payload(payload, Path(path))
-                        pending.append((None, BoundForward(None, None, False, future), path))
-                        if len(pending) >= compiler.workers:
-                            finish()
-                    while pending:
-                        finish()
-                    outcome = paths, None
-                except _PeerCompilationFailed:
-                    outcome = None, None
-                except _CompilationCollectiveError as failure:
-                    heartbeat.collective_error = failure.__cause__
-                except Exception as failure:
-                    outcome = None, f"{type(failure).__name__}: {failure}"
+            all_paths = {}
+            owned_by_rank = [set() for _ in ranks]
+            for batch_index, (batch_label, batch_missing, batch_counts, workers, batch_resources) in enumerate(rank_batches):
+                compiler_scope = scope.enter_context(ExitStack())
+                outcome, compiler, batch_paths, lent, sent = (None, None), None, {}, set(), []
+                batch_error = error
                 try:
-                    closing_status = (None if heartbeat.collective_error is not None
-                                      else _COMPILE_STATUS_FAILING if outcome[1] is not None
-                                      else _COMPILE_STATUS_RUNNING)
-                    heartbeat.close_compiler(compiler_scope, compiler, closing_status=closing_status)
-                except Exception as failure:
-                    if heartbeat.collective_error is not None:
-                        heartbeat.collective_error.add_note(
-                            f"compiler shutdown failed: {type(failure).__name__}: {failure}"
+                    if batch_error is None:
+                        compile_threads = allocate_compile_threads(
+                            batch_resources,
+                            workers,
+                            coordinator.hosts,
+                            max_threads=max_inner_compile_threads(_compile_options(self.options)),
                         )
-                    else:
-                        outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
-                if heartbeat.collective_error is not None:
-                    raise heartbeat.collective_error
-                status = _COMPILE_STATUS_FAILED if outcome[1] is not None else _COMPILE_STATUS_DONE
-                heartbeat.wait_for_peers(status)
-                outcomes = [None] * len(ranks)
-                dist.all_gather_object(outcomes, outcome, group=group)
-            finally:
-                for _, job in sent:
-                    Path(job).unlink(missing_ok=True)
-            # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
-            # outcomes, so every rank raises here and none skips a collective.
-            failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]
-            if failures:
-                raise RuntimeError(f"forward compilation failed: {failures}")
-            # Forwards lent to other ranks are complete once every rank reports.
-            stage.update(advance=len(lent))
+                        detail = f"{sum(workers)} compiler workers; per rank {workers}"
+                        if any(count > 1 for count in compile_threads):
+                            detail += f"; inner compile_threads {compile_threads}"
+                        if batch_label is not None:
+                            detail = f"{batch_label}: {detail}"
+                        stage.update(detail)
+                        assigned = [[] for _ in ranks]
+                        for host in dict.fromkeys(coordinator.hosts):
+                            members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                            if not any(batch_counts[index] for index in members):
+                                continue
+                            local = _balance_compilations([batch_counts[index] for index in members],
+                                                          [workers[index] for index in members])
+                            for borrower, forwards in zip(members, local):
+                                assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+                        if workers[share]:
+                            if use_compile_gpus:
+                                pool_helper_kwargs = {
+                                    **helper_kwargs,
+                                    "per_gpu_capacities": getattr(resources, "per_gpu_capacities", None),
+                                }
+                            else:
+                                pool_helper_kwargs = helper_kwargs
+                            compiler = compiler_scope.enter_context(CompilePool(
+                                self.device, options=self.options, workers=workers[share],
+                                compile_threads=compile_threads[share], **pool_helper_kwargs))
+                        loans = [(borrower, batch_missing[index]) for borrower, forwards in enumerate(assigned)
+                                 for owner, index in forwards if owner == share and borrower != share]
+                        lent = {(work[index].item_key, work[index].variant) for _, index in loans}
+                        from .forward_metadata import dumps
+
+                        if loans:
+                            jobs = self.root / 'lent'
+                            jobs.mkdir(parents=True, exist_ok=True)
+                            for borrower, index in loans:
+                                unit = work[index]
+                                if unit.kind == "stage":
+                                    rep_stage = unit.payload[0][1]
+                                    path = self._stage_path(rep_stage)
+                                    target = CompilePool.compile_payload(
+                                        rep_stage.forward,
+                                        example_args=rep_stage.example_args,
+                                        isolate_outputs=rep_stage.isolate_outputs,
+                                    )
+                                else:
+                                    name, forward = unit.target_key, unit.payload
+                                    path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
+                                    target = forward
+                                job = jobs / f"{path.stem}.forward"
+                                _atomic_write_file(job, lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file))
+                                sent.append((borrower, str(job)))
+                                # The borrower compiles it before every rank gathers the outcome below.
+                                batch_paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                except Exception as failure:
+                    batch_error = batch_error or f"{type(failure).__name__}: {failure}"
+                mailed = [None] * len(ranks)
+                dist.all_gather_object(mailed, sent, group=group)
+                borrowed = [job for jobs in mailed for borrower, job in jobs if borrower == share]
+                heartbeat = _CompilationHeartbeat(group, len(ranks))
+                try:
+                    try:
+                        if batch_error is not None:
+                            raise RuntimeError(batch_error)
+                        pending = []
+
+                        def finish():
+                            unit, bound, path = heartbeat.next_completed(pending)
+                            if bound.pending is not None:
+                                bound.pending.result()
+                            elif unit is not None and unit.kind == "forward" and materialize is None and not stream:
+                                # Restored and bound to this rank's own forward already.
+                                selected[unit.item_key] = bound
+                            if unit is not None:
+                                # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
+                                batch_paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
+                                stage.update(advance=1)
+
+                        for index in batch_missing:
+                            heartbeat.poll()
+                            unit = work[index]
+                            if (unit.item_key, unit.variant) in lent:
+                                continue
+                            if unit.kind == "stage":
+                                rep_stage = unit.payload[0][1]
+                                path = self._stage_path(rep_stage)
+                                future = compiler.submit(
+                                    rep_stage.forward,
+                                    path,
+                                    example_args=rep_stage.example_args,
+                                    isolate_outputs=rep_stage.isolate_outputs,
+                                )
+                                bound = BoundForward(None, rep_stage.forward, False, future,
+                                                     takes_args=rep_stage.example_args is not None)
+                            else:
+                                name, forward = unit.target_key, unit.payload
+                                path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
+                                bound = BoundForward(None, forward, False, compiler.submit(forward, path))
+                            pending.append((unit, bound, path))
+                            if compiler is not None and len(pending) >= compiler.workers:
+                                finish()
+                        if batch_index == 0:
+                            for index, unit in enumerate(work):
+                                heartbeat.poll()
+                                if index not in restored or (unit.item_key, unit.variant) in lent:
+                                    continue
+                                bound, path = restored[index]
+                                if bound is None:
+                                    batch_paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
+                                    stage.update(advance=1)
+                                    continue
+                                pending.append((unit, bound, path))
+                                if compiler is not None and len(pending) >= compiler.workers:
+                                    finish()
+                        for job in borrowed:
+                            heartbeat.poll()
+                            with open(job, 'rb') as file:
+                                payload, path = pickle.load(file)
+                            os.unlink(job)
+                            future = compiler.submit_payload(payload, Path(path))
+                            pending.append((None, BoundForward(None, None, False, future), path))
+                            if len(pending) >= compiler.workers:
+                                finish()
+                        while pending:
+                            finish()
+                        outcome = batch_paths, None
+                    except _PeerCompilationFailed:
+                        outcome = None, None
+                    except _CompilationCollectiveError as failure:
+                        heartbeat.collective_error = failure.__cause__
+                    except Exception as failure:
+                        outcome = None, f"{type(failure).__name__}: {failure}"
+                    try:
+                        closing_status = (None if heartbeat.collective_error is not None
+                                          else _COMPILE_STATUS_FAILING if outcome[1] is not None
+                                          else _COMPILE_STATUS_RUNNING)
+                        heartbeat.close_compiler(compiler_scope, compiler, closing_status=closing_status)
+                    except Exception as failure:
+                        if heartbeat.collective_error is not None:
+                            heartbeat.collective_error.add_note(
+                                f"compiler shutdown failed: {type(failure).__name__}: {failure}"
+                            )
+                        else:
+                            outcome = None, outcome[1] or f"{type(failure).__name__}: {failure}"
+                    if heartbeat.collective_error is not None:
+                        raise heartbeat.collective_error
+                    status = _COMPILE_STATUS_FAILED if outcome[1] is not None else _COMPILE_STATUS_DONE
+                    heartbeat.wait_for_peers(status)
+                    outcomes = [None] * len(ranks)
+                    dist.all_gather_object(outcomes, outcome, group=group)
+                finally:
+                    for _, job in sent:
+                        Path(job).unlink(missing_ok=True)
+                # Raise inside the phase so it ends as failed rather than complete. Every rank holds the same
+                # outcomes, so every rank raises here and none skips a collective.
+                failures = [(index, failure) for index, (_, failure) in zip(ranks, outcomes) if failure is not None]
+                if failures:
+                    raise RuntimeError(f"forward compilation failed: {failures}")
+                # Forwards lent to other ranks are complete once every rank reports.
+                stage.update(advance=len(lent))
+                for rank_index, (compiled, _) in enumerate(outcomes):
+                    all_paths.update(compiled)
+                    owned_by_rank[rank_index].update(path for path, _ in compiled.values())
         restored.clear()
         bound = None
-        paths = {key: value for compiled, _ in outcomes for key, value in compiled.items()}
+        paths = all_paths
         # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
         if coordinator.spans_hosts:
-            _share_artifacts([sorted({path for path, _ in compiled.values()}) for compiled, _ in outcomes],
+            _share_artifacts([sorted(owned) for owned in owned_by_rank],
                              group, ranks, root=share_root)
         error, sizes = None, None
         try:
@@ -2489,9 +3048,25 @@ class ForwardCache:
         ordered_names = allocation_order(functions, sizes, coordinator)
         selections = InductorSelections(self.device, coordinator=coordinator,
                                         lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
-        published, released, stage_saved = [], 0, set()
-        with phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
-            for name in ordered_names:
+        published, released, stage_saved, stage_frozen, retained_guard_bytes = [], 0, set(), set(), 0
+        stage_cache = None
+        if stream and stages_map:
+            stage_last_use = {}
+            for index, name in enumerate(ordered_names):
+                if name in stages_map:
+                    for stage_item in stages_map[name]:
+                        rel_path, _ = paths[stage_item.item_key, stage_item.variant]
+                        local_path = _resolve_shared_path(share_root, rel_path)
+                        stage_last_use[(stage_item.template_key, Path(local_path))] = index
+            if stage_last_use:
+                stage_cache = _StageTemplateCache(
+                    stage_last_use,
+                    max_entries=_STREAMED_STAGE_CACHE_LIMIT,
+                    on_evict=selections.release,
+                )
+        stage_scope = nullcontext(None) if stage_cache is None else stage_cache
+        with stage_scope, phase(progress, "Load and warm compiled forwards", total=len(functions)) as stage:
+            for step, name in enumerate(ordered_names):
                 forward = functions[name]
                 call_before_run = None if before_run is None else (lambda name=name: before_run(name))
                 if name in stages_map:
@@ -2500,18 +3075,30 @@ class ForwardCache:
                     for stage_item in stages:
                         grouped.setdefault(stage_item.template_key, []).append(stage_item)
                     templates, template_meta, failure = {}, [], None
+                    reused_tkeys, unreleased, needed_keys = set(), [], set()
                     all_cached = True
+                    loaded_any = False
+                    defer_token = _DEFER_STAGE_RELEASE.set(True)
                     try:
                         with _guard_code_cache(self.root / 'guards'):
                             for tkey, group_stages in grouped.items():
                                 rep = group_stages[0]
                                 rel_path, compiled_flag = paths[rep.item_key, rep.variant]
                                 local_path = _resolve_shared_path(share_root, rel_path)
-                                bound = self._load_stage(group_stages, local_path, required=True,
-                                                         before_run=call_before_run)
+                                cache_key = (tkey, Path(local_path))
+                                needed_keys.add(cache_key)
+                                bound = stage_cache.get(cache_key) if stage_cache is not None else None
+                                if bound is not None:
+                                    _validate_reused_stage(bound, group_stages, before_run=call_before_run)
+                                    reused_tkeys.add(tkey)
+                                else:
+                                    bound = self._load_stage(group_stages, local_path, required=True,
+                                                             before_run=call_before_run)
+                                    loaded_any = True
+                                    selections.register(bound)
+                                    unreleased.append(bound)
                                 bound.cache_hit = not compiled_flag
                                 all_cached = all_cached and bound.cache_hit
-                                selections.register(bound)
                                 templates[tkey] = bound
                                 template_meta.append((tkey, rep.item_key, rep.variant, rel_path, local_path))
                     except Exception as error:
@@ -2519,77 +3106,111 @@ class ForwardCache:
 
                         traceback.print_exc(limit=-40)
                         failure = f"{name}: {type(error).__name__}: {error}"
-                    selections._check(failure)
-                    coordinator.barrier(f"compiled warmup {name}", ranks)
-                    carry_bytes = _composite_carry_bytes(stages, templates)
-                    large_carry_bytes = _composite_carry_bytes(stages, templates, large_only=True)
-                    single_segment_bytes = _composite_single_segment_bytes(stages, templates)
-                    composite = CompiledCompositeForward(
-                        owner=forward,
-                        stages=stages,
-                        templates=templates,
-                        cache_hit=all_cached,
-                        capture_allocation_sizes=sizes[name],
-                        carry_allocation_bytes=carry_bytes,
-                        large_carry_allocation_bytes=large_carry_bytes,
-                        single_segment_allocation_bytes=single_segment_bytes,
-                    )
-                    unique_bounds = tuple(templates.values())
-                    try:
-                        modified_ids = selections.warm_composite(unique_bounds, composite, warmup,
-                                                                 before_run=call_before_run)
-                    except Exception as error:
-                        error.add_note(f"Warming compiled forward {name!r}")
-                        raise
-                    failure = None
-                    try:
-                        for tkey, item_key, variant, rel_path, local_path in template_meta:
-                            bound = templates[tkey]
-                            unchanged_frozen = (
-                                (bound.cache_hit or tkey in stage_saved)
-                                and id(bound) not in modified_ids
-                                and getattr(bound.backend, "_tuning_frozen", False)
-                            )
-                            if unchanged_frozen:
-                                selections.freeze(bound, update_serialized=False)
-                            else:
-                                selections.freeze(bound)
-                                if compilers[item_key, variant] == share and tkey not in stage_saved:
-                                    local_path.parent.mkdir(parents=True, exist_ok=True)
-                                    _save_compiled_function(bound.artifact, local_path)
-                                    stage_saved.add(tkey)
-                                    published.append(rel_path)
-                        composite.execution_identity = _composite_execution_identity(stages, templates)
-                        if stream:
-                            selected[name] = DeferredCompositeForward(
-                                cache=self,
-                                owner=forward,
-                                template_paths=tuple((tkey, local_path) for tkey, _, _, _, local_path in template_meta),
-                                cache_hit=all_cached,
-                                capture_allocation_sizes=sizes[name],
-                                before_run=call_before_run,
-                                execution_identity=composite.execution_identity,
-                                carry_allocation_bytes=carry_bytes,
-                                large_carry_allocation_bytes=large_carry_bytes,
-                                single_segment_allocation_bytes=single_segment_bytes,
-                            )
-                            for bound in unique_bounds:
-                                selections.release(bound)
-                            templates.clear()
-                            unique_bounds = None
-                            bound = None
-                            composite = None
-                            release_unused(generation=1)
-                        else:
-                            released += composite.prepare_capture()
-                            for bound in unique_bounds:
-                                selections.release(bound)
-                            selected[name] = composite
-                            composite = None
+                    finally:
+                        _DEFER_STAGE_RELEASE.reset(defer_token)
+                        if loaded_any:
                             release_unused(generation=0)
-                    except Exception as error:
-                        failure = f"{name}: {type(error).__name__}: {error}"
-                    selections._check(failure)
+                    try:
+                        selections._check(failure)
+                        coordinator.barrier(f"compiled warmup {name}", ranks)
+                        carry_bytes = _composite_carry_bytes(stages, templates)
+                        large_carry_bytes = _composite_carry_bytes(stages, templates, large_only=True)
+                        single_segment_bytes = _composite_single_segment_bytes(stages, templates)
+                        composite = CompiledCompositeForward(
+                            owner=forward,
+                            stages=stages,
+                            templates=templates,
+                            cache_hit=all_cached,
+                            capture_allocation_sizes=sizes[name],
+                            carry_allocation_bytes=carry_bytes,
+                            large_carry_allocation_bytes=large_carry_bytes,
+                            single_segment_allocation_bytes=single_segment_bytes,
+                        )
+                        unique_bounds = tuple(templates.values())
+                        try:
+                            modified_ids = selections.warm_composite(unique_bounds, composite, warmup,
+                                                                     before_run=call_before_run)
+                        except Exception as error:
+                            error.add_note(f"Warming compiled forward {name!r}")
+                            raise
+                        failure = None
+                        try:
+                            for tkey, item_key, variant, rel_path, local_path in template_meta:
+                                bound = templates[tkey]
+                                already_frozen_in_cache = (
+                                    tkey in reused_tkeys
+                                    and tkey in stage_frozen
+                                    and getattr(bound.backend, "_tuning_frozen", False)
+                                )
+                                unchanged_frozen = already_frozen_in_cache or (
+                                    (bound.cache_hit or tkey in stage_saved)
+                                    and id(bound) not in modified_ids
+                                    and getattr(bound.backend, "_tuning_frozen", False)
+                                )
+                                if unchanged_frozen:
+                                    selections.freeze(bound, update_serialized=False)
+                                else:
+                                    selections.freeze(bound)
+                                    if compilers[item_key, variant] == share and tkey not in stage_saved:
+                                        local_path.parent.mkdir(parents=True, exist_ok=True)
+                                        _save_compiled_function(bound.artifact, local_path)
+                                        stage_saved.add(tkey)
+                                        published.append(rel_path)
+                                stage_frozen.add(tkey)
+                            composite.execution_identity = _composite_execution_identity(stages, templates)
+                            if stream:
+                                selected[name] = DeferredCompositeForward(
+                                    cache=self,
+                                    owner=forward,
+                                    template_paths=tuple((tkey, local_path) for tkey, _, _, _, local_path in template_meta),
+                                    cache_hit=all_cached,
+                                    capture_allocation_sizes=sizes[name],
+                                    before_run=call_before_run,
+                                    execution_identity=composite.execution_identity,
+                                    carry_allocation_bytes=carry_bytes,
+                                    large_carry_allocation_bytes=large_carry_bytes,
+                                    single_segment_allocation_bytes=single_segment_bytes,
+                                )
+                                released_any = False
+                                for tkey, _, _, _, local_path in template_meta:
+                                    bound = templates[tkey]
+                                    cache_key = (tkey, Path(local_path))
+                                    if stage_cache is not None and stage_cache.is_retained(bound):
+                                        continue
+                                    if stage_cache is not None and stage_cache.should_retain(cache_key, step):
+                                        if hasattr(bound.backend, "_serialized_artifact"):
+                                            bound.backend._serialized_artifact = None
+                                        released_any = stage_cache.put(
+                                            cache_key, bound, step=step, protected=needed_keys,
+                                        ) or released_any
+                                    else:
+                                        selections.release(bound)
+                                        released_any = True
+                                    if bound in unreleased:
+                                        unreleased.remove(bound)
+                                if stage_cache is not None:
+                                    released_any = stage_cache.evict_finished(step) or released_any
+                                templates.clear()
+                                unique_bounds = None
+                                bound = None
+                                composite = None
+                                if released_any:
+                                    release_unused(generation=1)
+                            else:
+                                released += composite.prepare_capture()
+                                for bound in unique_bounds:
+                                    selections.release(bound)
+                                unreleased.clear()
+                                selected[name] = composite
+                                composite = None
+                                release_unused(generation=0)
+                        except Exception as error:
+                            failure = f"{name}: {type(error).__name__}: {error}"
+                        selections._check(failure)
+                    except BaseException:
+                        for bound in unreleased:
+                            selections.release(bound)
+                        raise
                     stage.update(advance=1)
                     continue
                 variant = getattr(forward, "compilation_variant", "shared")
@@ -2635,6 +3256,12 @@ class ForwardCache:
                         _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
+                        gm, gm_digest, retained_guard_bytes = _retain_deferred_guard_manager(
+                            bound,
+                            self.device,
+                            retained_bytes=retained_guard_bytes,
+                            headroom_bytes=self.headroom_bytes,
+                        )
                         selected[name] = DeferredCompiledForward(
                             cache=self,
                             owner=forward,
@@ -2643,9 +3270,12 @@ class ForwardCache:
                             capture_allocation_sizes=bound.capture_allocation_sizes,
                             before_run=call_before_run,
                             execution_identity=bound.execution_identity,
+                            _guard_manager=gm,
+                            _guards_state_digest=gm_digest,
                         )
                         selections.release(bound)
                         bound = None
+                        gm = None
                         release_unused(generation=1)
                     else:
                         released += bound.prepare_capture()
@@ -2677,7 +3307,16 @@ class ForwardCache:
         _, _, _, _, _, sizes = pickle.loads(payload)
         return sizes
 
-    def _load(self, forward, path, *, required=False, before_run=None):
+    def _load(
+        self,
+        forward,
+        path,
+        *,
+        required=False,
+        before_run=None,
+        guard_manager=None,
+        guards_state_digest=None,
+    ):
         path = Path(path)
         try:
             file = path.open('rb')
@@ -2685,10 +3324,16 @@ class ForwardCache:
             if required:
                 raise
             return None
+        reused_guards = False
         try:
             with file, bind_device(self.device, freeze_tuning=self.options.get(
                     'triton.autotune_at_compile_time', False)):
-                artifact = torch.compiler.load_compiled_function(file)
+                if guard_manager is not None and guards_state_digest is not None:
+                    with _reuse_guard_manager(guard_manager, guards_state_digest) as reuse_state:
+                        artifact = torch.compiler.load_compiled_function(file)
+                    reused_guards = reuse_state["reused"]
+                else:
+                    artifact = torch.compiler.load_compiled_function(file)
         except _CORRUPT_ARTIFACT_ERRORS as error:
             if required:
                 raise
@@ -2708,7 +3353,16 @@ class ForwardCache:
         release_unused(generation=0)
         if not artifact.guard_check(forward):
             if required:
-                reason = artifact._artifacts.guard_manager.check_verbose(artifact.prepare_f_locals(forward))
+                gm = artifact._artifacts.guard_manager
+                if reused_guards and getattr(gm, "verbose_code_parts", None) is None:
+                    from torch._dynamo.package import load_guard_manager, load_guards_state
+
+                    gm = load_guard_manager(
+                        load_guards_state(artifact._artifacts.guards_state),
+                        artifact._artifacts.original_code,
+                        artifact.fn.__globals__,
+                    )
+                reason = gm.check_verbose(artifact.prepare_f_locals(forward))
                 raise BindingMismatch(f"rank-local forward does not match compiled guards: {reason}")
             return None
         # Dynamo guards omit some offsets and aliases checked by the storage backend.
@@ -2752,73 +3406,13 @@ class ForwardCache:
             except OSError:
                 pass
             return None
-        release_unused(generation=0)
+        if not _DEFER_STAGE_RELEASE.get():
+            release_unused(generation=0)
         entries = [(None, item) if isinstance(item, CompiledStage) else item for item in stages]
         takes_args = entries[0][1].example_args is not None
-        any_spec = any(
-            isinstance(arg, StageTensorSpec)
-            for _, stage_item in entries
-            if stage_item.example_args is not None
-            for arg in stage_item.example_args
-        )
-        # Strict loads with StageTensorSpec skip synthetic FakeTensor checks here; real execution
-        # in warm_composite and graph capture validates every stage instance against real carry tensors.
-        if not (any_spec and not deferred_specs):
-            fake_mode = torch._subclasses.FakeTensorMode() if any_spec else None
-            seen_before_run = set()
-            for fwd_name, stage_item in entries:
-                if before_run is not None:
-                    if fwd_name is None:
-                        if None not in seen_before_run:
-                            before_run()
-                            seen_before_run.add(None)
-                    elif fwd_name not in seen_before_run:
-                        before_run(fwd_name)
-                        seen_before_run.add(fwd_name)
-                if stage_item.example_args is None:
-                    if not artifact.guard_check(stage_item.forward):
-                        if required:
-                            reason = artifact._artifacts.guard_manager.check_verbose(
-                                artifact.prepare_f_locals(stage_item.forward))
-                            raise BindingMismatch(
-                                f"stage {stage_item.key!r} does not match compiled guards: {reason}")
-                        return None
-                    token = _CHECK_BINDINGS.set(True)
-                    try:
-                        artifact(stage_item.forward)
-                    except _BindingsChecked:
-                        pass
-                    except BindingMismatch:
-                        if required:
-                            raise
-                        return None
-                    finally:
-                        _CHECK_BINDINGS.reset(token)
-                else:
-                    args = tuple(
-                        arg.to_fake(fake_mode) if isinstance(arg, StageTensorSpec) else arg
-                        for arg in stage_item.example_args
-                    )
-                    if not any_spec:
-                        args = _rebase_carry(args)
-                    if not artifact.guard_check(stage_item.forward, args):
-                        if required:
-                            reason = artifact._artifacts.guard_manager.check_verbose(
-                                artifact.prepare_f_locals(stage_item.forward, args))
-                            raise BindingMismatch(
-                                f"stage {stage_item.key!r} does not match compiled guards: {reason}")
-                        return None
-                    token = _CHECK_BINDINGS.set(True)
-                    try:
-                        artifact(stage_item.forward, args)
-                    except _BindingsChecked:
-                        pass
-                    except BindingMismatch:
-                        if required:
-                            raise
-                        return None
-                    finally:
-                        _CHECK_BINDINGS.reset(token)
+        if not _validate_stage_entries(artifact, entries, required=required, before_run=before_run,
+                                       deferred_specs=deferred_specs):
+            return None
         return BoundForward(artifact, entries[0][1].forward, True, takes_args=takes_args,
                             variant=entries[0][1].variant)
 

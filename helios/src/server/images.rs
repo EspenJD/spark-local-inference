@@ -1981,7 +1981,7 @@ async fn json_response(
                             (idx, encode_image_b64(&image, output_format, output_compression))
                         }));
                     }
-                    Some(DiffusionEvent::CompletedVideo(_)) => {
+                    Some(DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_)) => {
                         drop(active);
                         return rejection(
                             state,
@@ -1989,7 +1989,7 @@ async fn json_response(
                             "generation",
                             Error::execution(
                                 ExecutionError::Completion,
-                                "image generation received unexpected video output",
+                                "image generation received unexpected non-image output",
                             ),
                         );
                     }
@@ -2196,10 +2196,10 @@ fn stream_response(
                         }
                     }
                 }
-                Some(DiffusionEvent::CompletedVideo(_)) => {
+                Some(DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_)) => {
                     let err = Error::execution(
                         ExecutionError::Completion,
-                        "image generation received unexpected video output",
+                        "image generation received unexpected non-image output",
                     );
                     let payload = Protocol::Chat.failure(&err);
                     yield Ok(
@@ -3146,6 +3146,7 @@ pub(crate) mod tests {
             embedding_dim: None,
             score_dim: None,
             speech: None,
+            transcription: None,
             image_outputs: variants
                 .iter()
                 .enumerate()
@@ -4144,7 +4145,9 @@ pub(crate) mod tests {
                         break;
                     }
                     DiffusionEvent::Error(err) => panic!("diffusion generation failed: {err}"),
-                    DiffusionEvent::CompletedVideo(_) => panic!("unexpected video completion"),
+                    DiffusionEvent::CompletedVideo(_) | DiffusionEvent::CompletedAudio(_) => {
+                        panic!("unexpected non-image completion")
+                    }
                 }
             }
             assert_eq!(steps, vec![1, 2, 3]);
@@ -7025,6 +7028,7 @@ pub(crate) mod tests {
                     reclaimed_bytes: outcome.reclaimed_bytes,
                     kept_mapped_bytes: outcome.kept_mapped_bytes,
                     host_backup_bytes: outcome.host_backup_bytes,
+                    ..Default::default()
                 };
                 Ok(outcome)
             }

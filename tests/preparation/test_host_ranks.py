@@ -2690,14 +2690,14 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
 
     class _FakeFabric:
         streams = 1
-        transport = SimpleNamespace(endpoint="127.0.0.1:0")
 
         def __init__(self, *_a, **_kw):
+            self.transport = SimpleNamespace(
+                endpoint="127.0.0.1:0",
+                configure=lambda _endpoints: events.append("fabric_configure"),
+            )
             self.thread = SimpleNamespace(join=lambda timeout=None: None, is_alive=lambda: False)
             self.readers = {}
-
-        def configure(self, _endpoints):
-            pass
 
         def close(self):
             events.append("fabric_close")
@@ -2733,6 +2733,7 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
     monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(_ExitCalled(code)))
 
     def failing_prepare(*_a, **_kw):
+        events.append("prepare_called")
         raise RuntimeError("boom during prepare")
 
     try:
@@ -2744,6 +2745,8 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
                 checkpoint=SimpleNamespace(repository=str(snapshot), revision="rev"),
             )
         assert exc_info.value.code == 1
+        assert "fabric_configure" in events
+        assert "prepare_called" in events
         assert "fabric_close" in events
         assert "source_close" in events
         assert rendezvous.stopping.is_set()
@@ -2751,6 +2754,47 @@ def test_host_rendezvous_prepare_failure_closes_fabric_source_and_aborts_peers(t
     finally:
         for sock in (root_ctrl, peer_ctrl, root_exec, peer_exec):
             sock.close()
+
+
+def test_host_rendezvous_admit_fabric_closes_fabric_on_handshake_failure(monkeypatch):
+    """HostRendezvous._admit_fabric() closes its FabricSource if handshake or configure fails."""
+    from types import SimpleNamespace
+
+    from ignition.preparation import checkpoint_fabric, host_ranks
+
+    events = []
+
+    class _FailingFabric:
+        streams = 1
+
+        def __init__(self, *_a, **_kw):
+            self.transport = SimpleNamespace(
+                endpoint="127.0.0.1:0",
+                configure=lambda _endpoints: (_ for _ in ()).throw(RuntimeError("configure boom")),
+            )
+
+        def close(self):
+            events.append("fabric_close")
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.world = 2
+    rendezvous.identity = "id"
+    rendezvous.checkpoint_fabric = {"streams": 1}
+
+    monkeypatch.setattr(checkpoint_fabric, "FabricSource", _FailingFabric)
+    monkeypatch.setattr(host_ranks, "send_json", lambda _ctrl, _msg: None)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda _ctrl: {"endpoint": "127.0.0.1:1"})
+
+    with pytest.raises(RuntimeError, match="configure boom"):
+        rendezvous._admit_fabric(
+            [object()],
+            object(),
+            b"k" * 32,
+            server_factory=object(),
+            progress=None,
+            label="checkpoint ranges",
+        )
+    assert events == ["fabric_close"]
 
 
 def test_host_rendezvous_prepare_times_out_on_silent_peer_report(tmp_path, monkeypatch):
@@ -3284,3 +3328,188 @@ host_ranks.serve_peer(
         if proc.poll() is None:
             proc.kill()
             proc.communicate(timeout=5)
+
+
+def test_join_forwards_local_checkpoint_to_serve_peer(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ignition.cli import serve
+    from ignition.cli.config import Configuration
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("")
+    config = Configuration.load(cfg_path)
+    gpu = SimpleNamespace(index=0, name="NVIDIA GB10", uuid="GPU-peer", total_bytes=1 << 37,
+                          free_bytes=1 << 36, capability=(12, 1))
+    captured = {}
+
+    monkeypatch.setattr(serve.Configuration, "load", lambda path: config)
+    monkeypatch.setattr(serve.Host, "discover", lambda: SimpleNamespace(gpus=(gpu,)))
+    monkeypatch.setattr(host_ranks, "source_identity", lambda: "id")
+    monkeypatch.setattr(host_ranks, "local_topology", lambda g: {"host": "peer"})
+    monkeypatch.setattr(host_ranks, "knock",
+                        lambda *a, **kw: (SimpleNamespace(close=lambda: None), SimpleNamespace(close=lambda: None), {}))
+    monkeypatch.setattr(serve.environment, "apply", lambda *a, **kw: None)
+    monkeypatch.setattr(host_ranks, "serve_peer", lambda *a, **kw: captured.update(kw))
+
+    args = SimpleNamespace(config=cfg_path, gpu=0, rendezvous="127.0.0.1:29630", rank=1, ranks=2,
+                           local_checkpoint="prefer")
+    assert serve.join(args) == 0
+    assert captured["local_checkpoint"] == "prefer"
+
+    captured.clear()
+    args_none = SimpleNamespace(config=cfg_path, gpu=0, rendezvous="127.0.0.1:29630", rank=1, ranks=2,
+                                local_checkpoint=None)
+    assert serve.join(args_none) == 0
+    assert "local_checkpoint" not in captured
+
+    orig_session = host_ranks.serve_peer_session
+    session_captured = {}
+    monkeypatch.setattr(host_ranks, "knock",
+                        lambda *a, **kw: (SimpleNamespace(close=lambda: None), None, None))
+    monkeypatch.setattr(host_ranks, "serve_peer_session",
+                        lambda _ctrl, **kw: session_captured.update(kw) or 0)
+    assert serve.join(args) == 0
+    assert session_captured["local_checkpoint"] == "prefer"
+    assert session_captured["world"] == args.ranks
+
+    child_cmds = []
+    s_a, s_b = __import__("socket").socketpair()
+    try:
+        host_ranks.send_json(s_a, {"cmd": "run_child", "rendezvous": "127.0.0.1:39010", "world": 2, "label": "tp2"})
+        host_ranks.send_json(s_a, {"cmd": "finish"})
+        rc = orig_session(
+            s_b,
+            rank=1,
+            gpu=0,
+            world=args.ranks,
+            config=cfg_path,
+            local_checkpoint="require",
+            runner=lambda cmd, *, label: child_cmds.append(list(cmd)) or 0,
+        )
+        assert rc == 0
+        assert len(child_cmds) == 1
+        idx = child_cmds[0].index("--local-checkpoint")
+        assert child_cmds[0][idx + 1] == "require"
+    finally:
+        s_a.close()
+        s_b.close()
+
+
+def test_serve_peer_passes_local_checkpoint_and_reports_local_bytes(tmp_path, monkeypatch):
+    import contextlib
+    import signal
+    from types import SimpleNamespace
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source as transport
+    from ignition.preparation.bootstrap import BasePreparationConfig
+
+    observed = {}
+    messages = []
+
+    def prepare(snapshot, config, *, rank, group, progress=None):
+        return SimpleNamespace(memory_report={}, manifest=lambda: None, close=lambda: None)
+
+    class FakeSource:
+        def __init__(self, *args, **kwargs):
+            observed["source_kwargs"] = kwargs
+            self.stats = {"payload_bytes": 1 << 20}
+            self.streams = 4
+            self.channel_stats = []
+            self.local_files = {"a.safetensors": object()}
+            self.local_files_total = 2
+
+        def activate(self):
+            return contextlib.nullcontext(tmp_path)
+
+        def finish(self, *, keep_transport=False):
+            pass
+
+        def report(self):
+            return {
+                "transport": "fabric-tcp",
+                "payload_seconds": 0.5,
+                "payload_gbps": 0.016,
+                "local_checkpoint": "prefer",
+                "local_files_admitted": 1,
+                "local_files_total": 2,
+                "local_payload_bytes": 2 << 30,
+                "local_payload_seconds": 0.4,
+                "local_payload_gbps": 40.0,
+            }
+
+        def close_transport(self):
+            pass
+
+        def close(self):
+            pass
+
+    class Control:
+        def getsockname(self):
+            return ("127.0.0.1", 12345)
+
+        def close(self):
+            pass
+
+    commands = iter((
+        {"cmd": "checkpoint-source", "repository": "org/model", "revision": "rev1"},
+        {"cmd": "close"},
+    ))
+    assignment = {"config": BasePreparationConfig(), "prepare": prepare,
+                  "store": ("127.0.0.1", 29500), "exporting": False}
+    sent = []
+
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **kw: None)
+    monkeypatch.setattr(signal, "signal", lambda *a, **kw: None)
+    monkeypatch.setattr(transport, "token", lambda path: b"k" * 32)
+    monkeypatch.setattr(transport, "RemoteSource", FakeSource)
+    monkeypatch.setattr(host_ranks, "receive_json", lambda conn: next(commands))
+    monkeypatch.setattr(host_ranks, "receive_assignment", lambda conn: assignment)
+    monkeypatch.setattr(host_ranks, "send_json", lambda conn, obj: sent.append(obj))
+    monkeypatch.setattr(host_ranks, "_use_interface", lambda addr: None)
+    monkeypatch.setattr(dist, "TCPStore", lambda *a, **kw: object())
+    monkeypatch.setattr(dist, "init_process_group", lambda *a, **kw: None)
+    monkeypatch.setattr(dist, "destroy_process_group", lambda *a, **kw: None)
+
+    host_ranks.serve_peer(
+        Control(), Control(), 1, 2,
+        hub_cache=tmp_path / "hub",
+        progress=messages.append,
+        identity="test",
+        local_checkpoint="prefer",
+    )
+    assert sent[0]["report"]["checkpoint_source"]["local_payload_bytes"] == 2 << 30
+    assert sent[-1] == {"exit": 0}
+    assert observed["source_kwargs"]["hub_cache"] == tmp_path / "hub"
+    assert observed["source_kwargs"]["local_checkpoint"] == "prefer"
+    assert any("admitted 1/2 local checkpoint shards (prefer; 1 via rank zero)" in m for m in messages)
+    assert any("loaded 2.00 GiB from local checkpoint (1/2 shards" in m for m in messages)
+
+
+def test_rendezvous_prepare_accepts_case_variant_40_hex_snapshot(tmp_path, monkeypatch):
+    import torch.distributed as dist
+
+    from ignition.preparation import checkpoint_source as transport
+    from ignition.registry import Checkpoint
+
+    upper_rev = "A1B2C3D4E5F60718293A4B5C6D7E8F9012345678"
+    snap = tmp_path / "models--org--demo" / "snapshots" / upper_rev.lower()
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}")
+
+    class _StopAfterValidation(RuntimeError):
+        pass
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **kw: None)
+    monkeypatch.setattr(transport, "RootSource", lambda *a, **kw: (_ for _ in ()).throw(_StopAfterValidation("reached")))
+
+    rendezvous = object.__new__(host_ranks.HostRendezvous)
+    rendezvous.peers = {1: type("Peer", (), {"control": object()})()}
+    rendezvous.world = 2
+    rendezvous.stopping = threading.Event()
+    checkpoint = Checkpoint(alias="demo", repository="org/demo", revision=upper_rev, architecture="test", stored_bytes=1, device_bytes=1)
+
+    with pytest.raises(_StopAfterValidation, match="reached"):
+        rendezvous.prepare(snap, config=None, prepare=lambda *a, **kw: None, checkpoint=checkpoint)

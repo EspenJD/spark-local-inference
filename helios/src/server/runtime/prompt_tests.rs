@@ -335,6 +335,7 @@ mod retained_cost_qual_tests {
                     vec![]
                 },
                 spans: vec![],
+                ..crate::model::PromptData::default()
             },
             conditioned_inputs: vec![],
             conditioning: vec![],
@@ -348,10 +349,16 @@ mod retained_cost_qual_tests {
             tml_guard: None,
             ignore_eos: true,
             cache_salt: Some(cache_salt),
+            cache_write_policy: Default::default(),
             logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
+            prefill_only: false,
             preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         }
     }
 

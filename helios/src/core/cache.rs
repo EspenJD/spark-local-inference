@@ -7318,13 +7318,50 @@ mod tests {
 
     /// Replace a sealed entry file with `temporary`. Windows refuses to replace a
     /// read-only file, so the seal is lifted first; callers close their handles to it.
+    /// External filesystem filters on Windows can transiently hold a newly written or
+    /// unsealed file and reject the rename with `ERROR_ACCESS_DENIED` or
+    /// `ERROR_SHARING_VIOLATION`, so Windows retries those errors with bounded backoff.
     fn replace_sealed(temporary: &Path, path: &Path) {
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
             let mut permissions = fs::metadata(path).unwrap().permissions();
-            permissions.set_readonly(false);
-            fs::set_permissions(path, permissions).unwrap();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                fs::set_permissions(path, permissions).unwrap();
+            }
+            const MAX_ATTEMPTS: usize = 12;
+            let mut last_error = None;
+            for attempt in 0..MAX_ATTEMPTS {
+                match fs::rename(temporary, path) {
+                    Ok(()) => return,
+                    Err(error)
+                        if (error.kind() == io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+                            && attempt + 1 < MAX_ATTEMPTS =>
+                    {
+                        last_error = Some(error);
+                        if attempt == 0 {
+                            std::thread::yield_now();
+                        } else {
+                            let delay_ms = (1u64 << (attempt - 1).min(7)).min(100);
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                    }
+                    Err(error) => {
+                        last_error = Some(error);
+                        break;
+                    }
+                }
+            }
+            panic!(
+                "replace_sealed rename {} -> {} failed: {}",
+                temporary.display(),
+                path.display(),
+                last_error.unwrap()
+            );
         }
+        #[cfg(not(windows))]
         fs::rename(temporary, path).unwrap();
     }
 
@@ -7750,6 +7787,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![wire::PayloadLocation {
@@ -7933,6 +7971,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![
@@ -8499,6 +8538,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![

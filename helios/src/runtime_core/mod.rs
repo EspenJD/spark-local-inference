@@ -77,6 +77,31 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+/// Per-thread stack bounds for relinking, computed by the ELF64 analysis used at core load.
+/// `None` marks an unbounded call tree or one that reaches the driver's external `vprintf`.
+/// Helios retains the caller's stack requirement in the latter case but suppresses lowering
+/// `CU_LIMIT_STACK_SIZE`. `Err` indicates that analysis rejected the entire module.
+pub fn cubin_kernel_stack_needs(
+    image: &[u8],
+) -> std::result::Result<std::collections::HashMap<String, Option<u64>>, String> {
+    stack_limit::kernel_stack_needs(image).map(|needs| {
+        needs
+            .into_iter()
+            .map(|(symbol, need)| {
+                (
+                    symbol,
+                    need.filter(|need| !need.uses_vprintf).map(|need| need.bytes),
+                )
+            })
+            .collect()
+    })
+}
+/// Largest per-thread stack bytes of one kernel that automatic `CU_LIMIT_STACK_SIZE` sizing in
+/// core loading accepts; a larger statically bounded requirement fails core loading.
+pub const MAX_KERNEL_STACK_BYTES: u64 = stack_limit::MAX_STACK_LIMIT as u64;
+pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<()> {
+    protobuf::validate_eos_token_ids(ids, allow_empty)
+}
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;
@@ -86,9 +111,10 @@ pub fn embedded_publishers() -> Result<Vec<Publisher>> {
 #[cfg(any(test, feature = "test-tools"))]
 pub mod test_support;
 pub use protection::{
-    AuthorizedCore, CoreClaim, CoreLicense, LegacyEnvelopeAuthError, PayloadAuthorizedCore,
-    PayloadSource, PayloadVerifiedCore, Publisher, VerifiedCore, VerifiedLegacyMetadata,
-    authenticate_legacy_envelope, verify_core_metadata, verify_legacy_metadata,
+    AuthorizedCore, CompanionFile, CoreClaim, CoreLicense, LegacyEnvelopeAuthError,
+    MetadataSelection, PayloadAuthorizedCore, PayloadSource, PayloadVerifiedCore, Publisher,
+    VerifiedCore, VerifiedLegacyMetadata, authenticate_legacy_envelope, verify_core_metadata,
+    verify_legacy_metadata,
 };
 use std::path::Path;
 mod selection;
@@ -388,6 +414,7 @@ pub struct NativeResources {
     host_vmm: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
+    device_pages: Option<u32>,
     host_mappings: Vec<(u64, usize)>,
     #[cfg(unix)]
     host_mmap_spans: Vec<(u64, usize)>,
@@ -1742,6 +1769,7 @@ impl NativeResources {
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,
+                device_pages: None,
                 host_mappings: Vec::new(),
                 #[cfg(unix)]
                 host_mmap_spans: Vec::new(),

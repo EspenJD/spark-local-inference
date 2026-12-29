@@ -667,7 +667,8 @@ def test_composite_retire_and_staged_stream_reclaim_gen1_cycles_without_gen2(mon
         cache.root, cache.device, cache.headroom_bytes = tmp_path, "cpu", 0
         cache.options, cache.compile_workers, cache.lock_gpu_clocks = MappingProxyType({}), 1, False
         monkeypatch.setattr(aot.ForwardCache, "_load_stage", fake_load_stage)
-        monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, tmpls: 0)
+        monkeypatch.setattr(aot, "_composite_carry_bytes", lambda stages, tmpls, *, large_only=False: 0)
+        monkeypatch.setattr(aot, "_composite_single_segment_bytes", lambda stages, tmpls: 0)
         monkeypatch.setattr(aot, "_composite_execution_identity", lambda stages, tmpls: "id")
         selections = SimpleNamespace(
             register=lambda bound: None,

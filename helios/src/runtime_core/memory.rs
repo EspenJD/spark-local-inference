@@ -82,6 +82,7 @@ pub(super) struct PendingCapacityPublication {
 /// never exceed the device page-table headroom reserved for them.
 pub(super) struct PlannedHostBudgets {
     pub offload_host: Option<u64>,
+    pub integrated_memory: Option<u64>,
     pub max_sequence_pages: Option<NonZeroU64>,
     pub async_transfer_host_caps: Vec<u64>,
     pub capacity_publication: PendingCapacityPublication,
@@ -3184,7 +3185,7 @@ pub(super) fn plan_prefix_cache_overhead(
     input_window: u64,
     source_window: u64,
     shard: Option<(usize, usize)>,
-    integrated: bool,
+    integrated: Option<u64>,
     max_sequence_pages: Option<NonZeroU64>,
     minimum_pages: u64,
     initial_host_budget: impl FnOnce(u64) -> Result<u64>,
@@ -4020,6 +4021,7 @@ impl NativeModel {
                 Ok((memory, loaded, deferred))
             })
             .transpose()?;
+        let integrated_memory = integrated_state.map(|(memory, _, _)| memory.total);
         let host_class = self.host_memory_class();
         let policy = unified_host.map_or_else(
             || {
@@ -4191,7 +4193,7 @@ impl NativeModel {
             input_window,
             source_window,
             self.cluster().map(|cluster| (cluster.rank, cluster.world)),
-            integrated > 0,
+            integrated_memory,
             max_sequence_pages,
             minimum_pages,
             &host_budget_for,
@@ -5059,6 +5061,7 @@ impl NativeModel {
         };
         Ok(CacheSizing::Allocated(PlannedHostBudgets {
             offload_host: planned_offload_host,
+            integrated_memory,
             max_sequence_pages,
             async_transfer_host_caps,
             capacity_publication,
@@ -5139,6 +5142,7 @@ impl NativeModel {
         let mut capacity_targets = Vec::with_capacity(self.ranks.len());
         for (rank, core) in self.ranks.iter_mut().zip(cores.iter_mut()) {
             rank.cache = None;
+            rank.device_pages = None;
             let binding = core
                 .execution
                 .as_ref()
@@ -5230,20 +5234,40 @@ impl NativeModel {
             .zip(&geometry)
             .map(|(core, g)| super::cache_memory::pinned_kv_planes(core, g))
             .collect::<Result<Vec<_>>>()?;
+        let handle_limit =
+            super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some());
         let (original, planned) = super::cache_memory::compact_cache_layouts(
             &self.ranks,
             &geometry,
             &mut layouts,
             execution,
-            super::cache_memory::local_handle_limit(std::env::consts::OS, self.cluster().is_some()),
+            handle_limit,
             (local_device_pages < pages).then_some(local_device_pages),
             &pinned_planes,
         )?;
-        if original != planned {
-            progress.phase("Place cache backing", None).finish(format!(
-                "{original} → {planned} estimated VMM handles across {} local GPUs",
-                self.ranks.len(),
-            ));
+        let balloon_handles = super::cache_memory::split_balloon_granules_within_budget(
+            &self.ranks,
+            self.cluster().is_some(),
+            &geometry,
+            &mut layouts,
+            local_device_pages,
+            handle_limit,
+        )?;
+        let gpus = self.ranks.len();
+        let summary = match (original != planned, balloon_handles) {
+            (true, Some(split)) => Some(format!(
+                "{original} → {planned} estimated VMM handles across {gpus} local GPUs, {split} after segmentation for live KV cache resizing"
+            )),
+            (true, None) => Some(format!(
+                "{original} → {planned} estimated VMM handles across {gpus} local GPUs"
+            )),
+            (false, Some(split)) => Some(format!(
+                "{split} estimated VMM handles across {gpus} local GPUs after segmentation for live KV cache resizing"
+            )),
+            (false, None) => None,
+        };
+        if let Some(summary) = summary {
+            progress.phase("Place cache backing", None).finish(summary);
         }
         let mut aliases = vec![u32::MAX..0; snapshots as usize];
         for layout in &layouts {
@@ -5357,8 +5381,10 @@ impl NativeModel {
         // the 16-byte `[rows, pages]` upload runs in `publish_cache_capacities` after
         // payload readers have joined and relocations have completed.
         let mut capacity_targets = Vec::with_capacity(self.ranks.len());
+        let local_device_pages_u32 = u32::try_from(local_device_pages).unwrap_or(u32::MAX);
         for ((rank, core), geometry) in self.ranks.iter_mut().zip(cores.iter_mut()).zip(geometry) {
             rank.cache = Some(geometry);
+            rank.device_pages = Some(local_device_pages_u32);
             let binding = core
                 .execution
                 .as_ref()
@@ -5758,7 +5784,7 @@ pub(super) mod tests {
             max_active: active,
             input_staging: 0,
             shard: None,
-            integrated: true,
+            integrated: Some(128 * gib),
             max_sequence_pages: None,
         };
         let disk_only = crate::offload::PrefixCacheOffload {
@@ -5790,20 +5816,131 @@ pub(super) mod tests {
             memory_bytes: Some(warm_bytes),
             ..disk_only
         };
+        let orin_inputs = crate::offload::PrepareInputs {
+            integrated: Some(orin8.total),
+            ..inputs
+        };
         let orin_warm_budget =
             integrated_offload_host_budget(orin8, 4 * gib, orin(None), warm_bytes);
         let (_, warm_host) = warm_and_disk
-            .headroom_with_inputs_for_budget(1, &layout, inputs, None, orin_warm_budget)
+            .headroom_with_inputs_for_budget(1, &layout, orin_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(warm_host, warm_bytes + bounded);
         let discrete_inputs = crate::offload::PrepareInputs {
-            integrated: false,
+            integrated: None,
             ..inputs
         };
         let (_, discrete_warm_host) = warm_and_disk
             .headroom_with_inputs_for_budget(1, &layout, discrete_inputs, None, orin_warm_budget)
             .unwrap();
         assert_eq!(discrete_warm_host, warm_bytes + full);
+
+        // Large-row (`row_slots >= 32`) private single-rank disk offload selects compact
+        // pageable intake (`max(64, row_slots)` slots, 0 GPU page-table charge) on `<= 16 GiB`
+        // integrated hosts while keeping 2-window registered pinned intake on `32 GiB` / `128 GiB`
+        // SM121 integrated hosts, and `plan_prefix_cache_overhead` agrees 100% with preparation.
+        let mut large_row = flare_selene::testing::geometry(128, &[("kv", 4096)], 57 * 4096);
+        for name in ["kv", "state"] {
+            large_row
+                .codec_fields
+                .push(flare_selene::geometry::CodecField {
+                    buffer: name.into(),
+                    offset: 0,
+                    length: if name == "kv" { 4096 } else { 57 * 4096 },
+                    encoding: 0,
+                });
+        }
+        let large_geom = [large_row];
+        let large_layout = flare_selene::Layout::new(&large_geom).unwrap();
+        assert_eq!(large_layout.row_slots(), 57);
+        let compact_bytes = 64 * large_layout.page_record_bytes;
+        let two_window_bytes = flare_selene::offload::intake_slots(&large_layout, 1) as u64
+            * large_layout.page_record_bytes;
+        assert_eq!(two_window_bytes, 242 * 4096);
+        let temp_dir =
+            std::env::temp_dir().join(format!("flare-memory-compact-agree-{}", std::process::id()));
+        for compression in [
+            crate::offload::KvCompression::Off,
+            crate::offload::KvCompression::Cpu,
+        ] {
+            let mut ranked = large_geom.clone();
+            ranked[0].placement = compression;
+            for (total_ram, budget, expect_compact) in [
+                (6_700_400_640, 2 * gib, true),
+                (8 * gib, 3 * gib, true),
+                (16 * gib, 6 * gib, true),
+                ((16 * gib) + 1, 6 * gib, false),
+                (32 * gib, 12 * gib, false),
+                (128 * gib, 8 * gib, false),
+                (128 * gib, 80 * gib, false),
+            ] {
+                let case_dir = temp_dir.join(format!("{compression}-{total_ram}-{budget}"));
+                let cfg = crate::offload::PrefixCacheOffload {
+                    compression,
+                    memory_bytes: Some(0),
+                    disk: Some(case_dir),
+                    disk_limit: Some(gib),
+                    ..Default::default()
+                };
+                let plan = plan_prefix_cache_overhead(
+                    &cfg,
+                    &ranked,
+                    1,
+                    8,
+                    0,
+                    0,
+                    None,
+                    Some(total_ram),
+                    NonZeroU64::new(256),
+                    64,
+                    |_| Ok(budget),
+                )
+                .unwrap();
+                let expected_tier = if expect_compact {
+                    compact_bytes
+                } else {
+                    two_window_bytes
+                };
+                let expected_dev = if expect_compact {
+                    6 << 20
+                } else {
+                    two_window_bytes.div_ceil(512) + (6 << 20)
+                };
+                assert_eq!(plan.tier_host, expected_tier);
+                assert_eq!(plan.device_bytes, expected_dev);
+
+                let registrar = flare_selene::testing::TrackingRegistrar::default();
+                let flare_selene::offload::Preparation::Store(prepared) =
+                    flare_selene::offload::prepare_with_inputs_budget(
+                        &cfg,
+                        [9; 32],
+                        ranked.to_vec(),
+                        vec![(0, 0)],
+                        crate::offload::PrepareInputs {
+                            max_active: 8,
+                            input_staging: 0,
+                            shard: None,
+                            integrated: Some(total_ram),
+                            max_sequence_pages: NonZeroU64::new(256),
+                        },
+                        Some(plan.tier_host),
+                        &registrar,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected prepared disk store");
+                };
+                let pool = prepared.memory_pool.as_ref().unwrap();
+                assert_eq!(pool.bytes(), plan.tier_host);
+                assert_eq!(pool.pageable(), expect_compact);
+                assert_eq!(pool.registered(), !expect_compact);
+                assert_eq!(
+                    registrar.calls.lock().unwrap().len(),
+                    usize::from(!expect_compact)
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 
     #[test]
@@ -6147,9 +6284,22 @@ pub(super) mod tests {
             pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
             ..Default::default()
         };
-        assert!(plan_prefix_cache_overhead(
-            &direct_cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(0),
-        ).is_ok());
+        assert!(
+            plan_prefix_cache_overhead(
+                &direct_cfg,
+                &geometry,
+                1,
+                2,
+                0,
+                0,
+                None,
+                Some(128 << 30),
+                NonZeroU64::new(pages),
+                pages,
+                |_| Ok(0),
+            )
+            .is_ok()
+        );
 
         // Compressed pool-only requires a private capture buffer and fails with
         // Capacity before registration when the host budget is short.
@@ -6159,9 +6309,21 @@ pub(super) mod tests {
             ..Default::default()
         };
         let required = (pages + layout.row_slots() as u64) * layout.page_record_bytes;
-        let plan = |budget| plan_prefix_cache_overhead(
-            &cfg, &geometry, 1, 2, 0, 0, None, true, NonZeroU64::new(pages), pages, |_| Ok(budget),
-        );
+        let plan = |budget| {
+            plan_prefix_cache_overhead(
+                &cfg,
+                &geometry,
+                1,
+                2,
+                0,
+                0,
+                None,
+                Some(128 << 30),
+                NonZeroU64::new(pages),
+                pages,
+                |_| Ok(budget),
+            )
+        };
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());
     }

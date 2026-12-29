@@ -191,8 +191,7 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`VIDEO_RGB_U8` and standalone diffusion `AUDIO_PCM_F32` (without a co-emitted
-`VIDEO_NV12_U8` track) are designed, not implemented.
+`VIDEO_RGB_U8` is designed, not implemented.
 
 ### Autoregressive speech and voice cloning
 
@@ -252,6 +251,29 @@ from the loaded manifest, greedily packs and micro-coalesces requests into the
 smallest matching `(packed_token_capacity, token_capacity, batch_capacity)`
 bucket, and scatters validated finite float32 readbacks in request order.
 
+### Audio transcription and translation
+
+Single-clip text-outputting cores with `ModelContract.audio_input` and an
+`AUDIO_ENCODE` graph (without `AUDIO_PCM_F32` speech outputs or
+`FrontendContract.speech` on the same `audio_input`) may declare
+`FrontendContract.transcription` (`TranscriptionFrontend`, field 14, tags
+`1..=6`) to serve `/v1/audio/transcriptions` (when `prompt_template` is
+non-empty) and/or `/v1/audio/translations` (when `translation_prompt_template`
+is non-empty; at least one must be non-empty). Both templates render per clip
+via Helios's sandboxed Jinja engine with `audio_samples`, `sample_rate`,
+`audio_channels`, `audio_duration_ms`, `language`, `prompt` (verified at request
+render time to ensure the template consumes `prompt` for the active request
+context, returning HTTP 400 `unsupported_feature` if ignored, and encoded as
+ordinary text so caller text cannot inject control tokens), and `task`
+(`"transcribe"` or `"translate"`), alongside optional `languages` allowlist
+(also compatible with `LANGUAGE_INDEX`), `default_language`, and optional
+`default_max_tokens_per_second` / `default_max_tokens_offset` bounds. Dedicated
+non-chat ASR cores (empty `assistant_marker`, no tools, reasoning,
+`reasoning_effort`, `encode`, or `prefix_boundary`) may use `PromptRawText` with
+tokenizer-only assets, skip grammar compilation, reject HTTP text/chat/completions
+routes with HTTP 400 `unsupported_feature`, and reject gRPC `ContinuationService`
+RPCs with `FAILED_PRECONDITION`.
+
 ### Iterative diffusion and omni graphs
 
 Iterative diffusion cores declare three graph operations—`DIFFUSION_ENCODE`
@@ -284,10 +306,11 @@ enabled so `flare.preview_images` holds for every advertised image resolution)
 to stream intermediate preview frames when callers request `partial_images`
 (`1..=3`) with `stream: true`. Each `DIFFUSION_DECODE` graph sets
 `token_capacity` to its latent `patch_tokens` matching the corresponding
-`DIFFUSION_DENOISE` graph and declares either an image output (`IMAGE_RGB_U8`
-or `IMAGE_RGBA_U8`) or a video output (`VIDEO_NV12_U8`, optionally paired with
-a co-emitted `AUDIO_PCM_F32` buffer on the same decode graph) as
-`OutputBinding` entries matched 1:1 by `ExecutionGraph.output_bindings`. All
+`DIFFUSION_DENOISE` graph and declares an image output (`IMAGE_RGB_U8` or
+`IMAGE_RGBA_U8`), a video output (`VIDEO_NV12_U8`, optionally paired with a
+co-emitted `AUDIO_PCM_F32` buffer on the same decode graph), or a standalone
+audio output (`AUDIO_PCM_F32`, served on `/v1/audio/speech`) as `OutputBinding`
+entries matched 1:1 by `ExecutionGraph.output_bindings`. All
 stochastic noise generation, schedule arithmetic, classifier-free guidance,
 sampler updates, and RGB or BT.709 limited-range NV12 uint8 conversion execute
 inside captured CUDA graphs. For `VIDEO_NV12_U8` (`rank_zero_only = true`),
@@ -578,7 +601,10 @@ generation stops only on core EOS IDs). Header
 controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
 the recipient suffix, continuation begins inside the prepared body, and
 structured-output grammars preserve frames while constraining user answers and
-allowing registered tool recipients.
+allowing registered tool recipients. Forced `tool_choice` overlays a stricter
+decode-time grammar (forbidding `to=user`, enforcing closed `<atem:parameter>`
+tags, and forbidding trailing frame-resume headers before EOS); see
+[the native inference APIs](../docs/api.md).
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination
