@@ -16443,3 +16443,296 @@ fn partial_terminal_prefill_sibling_does_not_lock_out_prefill_discovery() {
     assert_eq!(plan.estimated_duration_ns(), expected_4k);
     assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 4096, 4096, 0), Some(415 * MS));
 }
+
+fn vision_ttft_engine(active: usize, prefill_chunk_size: usize) -> RequestScheduler {
+    let mut s = RequestScheduler::new(
+        [19; 32],
+        SchedulerLimits {
+            request_slots: active.next_power_of_two(),
+            max_active: active,
+            max_sequence_tokens: 65_536,
+            prefill_chunk_size,
+            pages: 4096,
+            snapshots: 64,
+        },
+        SchedulerCapabilities {
+            completion_token_capacity: 16,
+            vocabulary: 1024,
+            page_tokens: 64,
+            vision: crate::model::VisionCapabilities {
+                feature_slots: active,
+                features_per_request: 16_384,
+                max_images: 4,
+                patches_per_feature: 4,
+                patch_capacities: vec![256, 1024, 4096, 16_384],
+                patch_features: 0,
+            },
+            draft_pages_per_request: 0,
+            completion_inputs: vec![],
+            async_grammar_graphs: vec![],
+            speculative_allocations: vec![],
+            state_rows_per_request: Some(4),
+            core_parameters: vec![],
+        },
+    )
+    .unwrap();
+    let mut graphs = super::tests::duration_graphs(active);
+    for g in &mut graphs {
+        g.estimated_duration_ns = match g.kind {
+            GraphKind::Decode => MS,
+            GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Vision => 2000 * MS,
+            _ => MS / 10,
+        };
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    s
+}
+
+fn run_vision_step(s: &mut RequestScheduler) -> ScheduledPlan {
+    let plan = s.plan().expect("scheduler has executable work");
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    let mut records = vec![CompletionRecord::default(); s.limits.request_capacity()];
+    for (row, lane) in plan.lanes.iter().enumerate() {
+        let kind = plan.lane_kind(row);
+        let r = s.request(lane.request).unwrap();
+        let prefill_end = lane.start_position + lane.tokens as u64;
+        let emitted = usize::from(
+            (matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && prefill_end == r.prompt_tokens as u64)
+                || matches!(kind, GraphKind::Decode | GraphKind::Resume),
+        );
+        records[lane.request.slot as usize] = CompletionRecord {
+            generation: lane.request.generation as i64,
+            submission_sequence: fence.0 as i64,
+            consumed_tokens: match kind {
+                GraphKind::Prefill | GraphKind::TerminalPrefill => prefill_end,
+                GraphKind::Decode | GraphKind::Resume => r.consumed_tokens + 1,
+                _ => r.consumed_tokens,
+            } as i64,
+            generated_tokens: r.generated_tokens as i64 + emitted as i64,
+            token_id: if emitted == 1 { 99 } else { -1 },
+            status: if emitted == 1 && r.generated_tokens + 1 == r.max_new_tokens {
+                2
+            } else {
+                1
+            },
+            ..Default::default()
+        };
+    }
+    s.advance_to(s.now_ns + plan.estimated_duration_ns()).unwrap();
+    let output = s.complete(fence, &records, Default::default()).unwrap();
+    for token in output {
+        s.published_output(token.request, fence).unwrap();
+    }
+    plan
+}
+
+#[test]
+fn ttft_guard_skips_unready_vision_request_for_runnable_overdue_prompt() {
+    // Under Oldest: an older Vision request waiting on host conditioning must not hold the
+    // protected TTFT slot and deny forced rounds to a runnable overdue text prompt.
+    let mut s = vision_ttft_engine(4, 512);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Oldest,
+        ttft_decode_interleave: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoder = add(&mut s, 1, 64, 512);
+    ready(&mut s, &[decoder]);
+    let image = add(&mut s, 2, 128, 16);
+    s.set_vision_images(image, &[256]).unwrap();
+    initialize(&mut s, image);
+    s.conditioned_inputs_ready(image, false).unwrap();
+    assert_eq!(s.request(image).unwrap().phase, RequestPhase::Vision);
+
+    s.advance_to(s.now_ns + MS).unwrap();
+    let text = add(&mut s, 3, 2048, 16);
+    initialize(&mut s, text);
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+
+    // Ordinary planning prefers Decode over Prefill here; only the TTFT guard forces `text`.
+    s.ttft_interleave = 1;
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Decode);
+    s.ttft_interleave = 0;
+
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(text));
+    let forced = s.plan().unwrap();
+    assert!(forced.kind.is_prefill());
+    assert_eq!(forced.lanes[0].request, text);
+
+    // Once host conditioning finishes, the older image request reclaims the guarded slot.
+    s.conditioned_inputs_ready(image, true).unwrap();
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(image));
+    let forced_vision = s.plan().unwrap();
+    assert_eq!(forced_vision.kind, GraphKind::Vision);
+    assert_eq!(forced_vision.lanes[0].request, image);
+
+    // Under Shortest: an unready Vision request that is both oldest and shortest must not block
+    // either the shortest runnable prompt or the anti-starvation turn owed to the oldest runnable
+    // prompt.
+    let mut s = vision_ttft_engine(4, 512);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Shortest,
+        ttft_decode_interleave: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoder = add(&mut s, 10, 64, 512);
+    ready(&mut s, &[decoder]);
+    let image = add(&mut s, 11, 128, 16);
+    s.set_vision_images(image, &[256]).unwrap();
+    initialize(&mut s, image);
+    s.conditioned_inputs_ready(image, false).unwrap();
+
+    s.advance_to(s.now_ns + MS).unwrap();
+    let long_text = add(&mut s, 12, 2048, 16);
+    initialize(&mut s, long_text);
+
+    s.advance_to(s.now_ns + MS).unwrap();
+    let short_text = add(&mut s, 13, 1024, 16);
+    initialize(&mut s, short_text);
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(short_text));
+    let first = run_vision_step(&mut s);
+    assert!(first.kind.is_prefill());
+    assert_eq!(first.lanes[0].request, short_text);
+    assert!(s.ttft_owe_oldest);
+
+    // Spend the single interleave round on Decode, then verify the owed turn goes to `long_text`.
+    let decode_step = run_vision_step(&mut s);
+    assert_eq!(decode_step.kind, GraphKind::Decode);
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(long_text));
+    let owed = run_vision_step(&mut s);
+    assert!(owed.kind.is_prefill());
+    assert_eq!(owed.lanes[0].request, long_text);
+    assert!(!s.ttft_owe_oldest);
+}
+
+#[test]
+fn ttft_guard_skips_window_snapshot_ready_request_for_runnable_overdue_prompt() {
+    let mut s = vision_ttft_engine(4, 4096);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Oldest,
+        ttft_decode_interleave: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    // Admit a multi-window image request (5 x 4096 = 20,480 features > 16,384 arena) and advance
+    // it through its first window snapshot via production transitions until
+    // `window_snapshot_ready` is set.
+    let images: Vec<ConditionedInput> = (0..5)
+        .map(|i| ConditionedInput {
+            token_span: 17 + i * 4096..17 + (i + 1) * 4096,
+            feature_range: i * 4096..(i + 1) * 4096,
+            patches: 16_384,
+        })
+        .collect();
+    let mut spec = RequestSpec {
+        prompt: vec![7; images.last().unwrap().token_span.end + 23],
+        message_boundaries: vec![],
+        conditioning: images
+            .iter()
+            .enumerate()
+            .map(|(i, input)| ConditioningEvent {
+                position: input.token_span.start as u64,
+                identity: [i as u8; 32],
+            })
+            .collect(),
+        max_new_tokens: 16,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: false,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let image = s.admit(spec.clone()).unwrap();
+    s.set_conditioned_inputs(image, &images).unwrap();
+    for _ in 0..64 {
+        let req = s.request(image).unwrap();
+        if req.conditioned_window_ready() {
+            break;
+        }
+        if req.phase == RequestPhase::Vision && !req.conditioned_inputs_ready {
+            s.conditioned_inputs_ready(image, true).unwrap();
+        }
+        run_vision_step(&mut s);
+    }
+    assert!(s.request(image).unwrap().conditioned_window_ready());
+    assert_eq!(s.request(image).unwrap().phase, RequestPhase::Restore);
+
+    let decoder = add(&mut s, 20, 64, 512);
+    ready(&mut s, &[decoder]);
+    spec.conditioning.clear();
+    spec.prompt = vec![21; 8192];
+    let text = s.admit(spec).unwrap();
+    initialize(&mut s, text);
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    s.ttft_interleave = 1;
+    assert_eq!(s.plan().unwrap().kind, GraphKind::Decode);
+    s.ttft_interleave = 0;
+
+    // `image` is older but waiting on `resume_conditioned_window`; `text` must get the guarded slot.
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(text));
+    let forced = s.plan().unwrap();
+    assert!(forced.kind.is_prefill());
+    assert_eq!(forced.lanes[0].request, text);
+
+    // Resuming the next window clears `window_snapshot_ready` and restores `image` to the guard.
+    let resumed = s.resume_conditioned_window(image).unwrap();
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(resumed));
+    let forced_restore = s.plan().unwrap();
+    assert_eq!(forced_restore.kind, GraphKind::Restore);
+    assert_eq!(forced_restore.lanes[0].request, resumed);
+}
+
+#[test]
+fn ttft_note_round_still_tracks_inflight_non_pipelinable_overdue_request() {
+    // `commit` increments `request.pending` before calling `note_ttft_round`. Keeping in-flight
+    // non-pipelinable requests in `ttft_overdue_requests` ensures `ttft_interleave` is refilled
+    // instead of reset when a Vision step commits.
+    let mut s = vision_ttft_engine(4, 512);
+    s.configure_policy(PolicyConfig {
+        ttft_target_ms: 50.0,
+        ttft_order: TtftOrder::Oldest,
+        ttft_decode_interleave: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let decoder = add(&mut s, 30, 64, 512);
+    ready(&mut s, &[decoder]);
+    let image = add(&mut s, 31, 128, 16);
+    s.set_vision_images(image, &[256]).unwrap();
+    initialize(&mut s, image);
+    s.conditioned_inputs_ready(image, true).unwrap();
+
+    s.advance_to(s.now_ns + 100 * MS).unwrap();
+    let now = s.now_ns;
+    s.request_mut(decoder).unwrap().accounting.last_output_ns = Some(now);
+    s.ttft_interleave = 0;
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Vision);
+    assert_eq!(plan.lanes[0].request, image);
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&plan, fence).unwrap();
+    assert_eq!(s.request(image).unwrap().pending, 1);
+    assert!(!s.eligible(s.request(image).unwrap()));
+    assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(image));
+    assert_eq!(s.ttft_interleave, 2);
+}

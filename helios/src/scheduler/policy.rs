@@ -4383,6 +4383,9 @@ impl RequestScheduler {
             .min_by_key(|r| (r.accounting.arrival_ns, r.admission_order))
     }
 
+    /// Requests past the TTFT target that have not produced their first token and are not waiting
+    /// on host vision preparation or a window-snapshot handoff. Keeps in-flight (`pending > 0`)
+    /// requests so `note_ttft_round` still observes a non-pipelinable step right after `commit`.
     fn ttft_overdue_requests(&self) -> impl Iterator<Item = &LiveRequest> {
         let target = (self.policy.ttft_target_ms * 1e6) as u64;
         self.slots
@@ -4392,6 +4395,8 @@ impl RequestScheduler {
             .filter(move |r| {
                 awaiting_first_token(r)
                     && self.request_kind(r).is_some()
+                    && !r.window_snapshot_ready
+                    && !(r.phase == RequestPhase::Vision && !r.conditioned_inputs_ready)
                     && self.now_ns.saturating_sub(r.accounting.arrival_ns) >= target
             })
     }
