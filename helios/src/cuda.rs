@@ -814,8 +814,177 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
 pub(crate) struct Stream {
     driver: Arc<Driver>,
     context: usize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    device: i32,
     handle: usize,
     is_green_ctx: bool,
+}
+
+/// Byte count read back by [`flush_d2h_tail`] to drain posted PCIe writes.
+pub(crate) const D2H_TAIL_FENCE_BYTES: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_u64_nvidia_param(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn strip_matching_quotes(raw: &str) -> &str {
+    let s = raw.trim();
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+/// Report whether `/proc/driver/nvidia/params` enables PCIe Relaxed Ordering
+/// globally (`EnablePCIERelaxedOrderingMode != 0`) or through `RegistryDwords`
+/// / `RegistryDwordsPerDevice` (`RmSetPCIERelaxedOrdering != 0`, matched
+/// case-insensitively). Unparseable values on a matching key fail safe to `true`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn pcie_relaxed_ordering_requires_d2h_fence(params: &str) -> bool {
+    let mut global_ro = 0u64;
+    let mut rm_ro = 0u64;
+    let mut per_device_ro = false;
+    for line in params.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let unquoted = strip_matching_quotes(value);
+        match key.trim() {
+            "EnablePCIERelaxedOrderingMode" => match parse_u64_nvidia_param(unquoted) {
+                Some(parsed) => global_ro = parsed,
+                None => return true,
+            },
+            "RegistryDwords" => {
+                for entry in unquoted.split(';') {
+                    if let Some((k, v)) = entry.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("RmSetPCIERelaxedOrdering")
+                    {
+                        match parse_u64_nvidia_param(v) {
+                            Some(parsed) => rm_ro = parsed,
+                            None => return true,
+                        }
+                    }
+                }
+            }
+            "RegistryDwordsPerDevice" => {
+                let mut device_ro = 0u64;
+                for mut segment in unquoted.split(';') {
+                    while let Some((raw_k, raw_v)) = segment.split_once('=') {
+                        let k = raw_k.split_whitespace().last().unwrap_or("");
+                        let v_trimmed = raw_v.trim_start();
+                        let (val, rest) = match v_trimmed.find(char::is_whitespace) {
+                            Some(idx) => (&v_trimmed[..idx], v_trimmed[idx..].trim_start()),
+                            None => (v_trimmed, ""),
+                        };
+                        if k.eq_ignore_ascii_case("pci") {
+                            per_device_ro |= device_ro != 0;
+                            device_ro = 0;
+                        } else if k.eq_ignore_ascii_case("RmSetPCIERelaxedOrdering") {
+                            match parse_u64_nvidia_param(val) {
+                                Some(parsed) => device_ro = parsed,
+                                None => return true,
+                            }
+                        }
+                        segment = rest;
+                    }
+                }
+                per_device_ro |= device_ro != 0;
+            }
+            _ => {}
+        }
+    }
+    global_ro != 0 || rm_ro != 0 || per_device_ro
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    match std::fs::read_to_string("/proc/driver/nvidia/params") {
+        Ok(params) => pcie_relaxed_ordering_requires_d2h_fence(&params),
+        // Fail-safe on Linux when driver parameters cannot be read (for example,
+        // inside a restricted container where /proc/driver/nvidia is masked).
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    false
+}
+
+/// Compute the trailing non-posted H2D readback span `(host_tail_addr, count)`
+/// for a staged pinned D2H destination of `len` bytes.
+pub(crate) fn d2h_tail_fence_span(
+    host_base: u64,
+    len: usize,
+    fence_device_ptr: u64,
+) -> Result<Option<(u64, usize)>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let count = len.min(D2H_TAIL_FENCE_BYTES);
+    let offset = (len - count) as u64;
+    let tail = host_base.checked_add(offset).filter(|&tail| {
+        host_base != 0
+            && fence_device_ptr != 0
+            && host_base.checked_add(len as u64).is_some()
+            && usize::try_from(tail).is_ok()
+    });
+    match tail {
+        Some(tail) => Ok(Some((tail, count))),
+        None => Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "invalid D2H tail fence span ({len} bytes at {host_base:#x}, fence {fence_device_ptr:#x})"
+            ),
+        )),
+    }
+}
+
+/// Drain posted PCIe device-to-host writes into coherent host memory before
+/// stream event or wake-word completion.
+///
+/// Under PCIe Relaxed Ordering, posted `RO=1` D2H writes can be overtaken by a
+/// subsequent event or wake-word completion write in the Root Complex. Queueing
+/// a same-stream non-posted H2D read (`cuMemcpyHtoDAsync_v2`) of up to 64
+/// trailing bytes from each distinct staged pinned destination into a dedicated
+/// device scratch buffer enforces both PCIe link ordering (non-posted read
+/// behind prior posted writes) and per-buffer Root Complex address-hazard drain
+/// before completion becomes visible to the CPU.
+pub(crate) unsafe fn flush_d2h_tail(
+    stream: &Stream,
+    fence: &DeviceBuffer,
+    host_base: u64,
+    len: usize,
+) -> Result<()> {
+    let Some((tail, count)) = d2h_tail_fence_span(host_base, len, fence.ptr())? else {
+        return Ok(());
+    };
+    // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live pinned
+    // host range and `fence` is a live `>= D2H_TAIL_FENCE_BYTES`-byte device
+    // buffer retained until `stream` drains.
+    unsafe {
+        stream.copy_htod_async(
+            fence.ptr(),
+            tail as usize as *const std::ffi::c_void,
+            count,
+        )
+    }
+    .map_err(|error| {
+        Error::Execution(ExecutionError::State(Failure::caused_by(
+            format!(
+                "flushing {count}-byte D2H tail from {tail:#x} (span {len} bytes at {host_base:#x}) into fence {:#x}: {error}",
+                fence.ptr()
+            ),
+            error,
+        )))
+    })
 }
 
 /// Reject a batch whose arrays disagree in length, that has more than
@@ -898,6 +1067,7 @@ impl Stream {
         Ok(Self {
             driver,
             context,
+            device: expected_device,
             handle: handle as usize,
             is_green_ctx,
         })
@@ -912,6 +1082,20 @@ impl Stream {
             (self.driver.device_attribute)(&mut integrated, ATTRIBUTE_INTEGRATED, device)
         })?;
         Ok(integrated != 0)
+    }
+
+    /// Report whether pinned D2H copies on this stream need a trailing H2D
+    /// readback to drain posted PCIe Relaxed Ordering writes before an event
+    /// completes. Integrated GPUs and non-Linux hosts do not require it.
+    pub(crate) fn needs_d2h_tail_fence(&self) -> Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(!self.is_integrated(self.device)? && detect_pcie_relaxed_ordering_d2h_fence())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(false)
+        }
     }
 
     #[cfg(windows)]
@@ -953,6 +1137,7 @@ impl Stream {
         Ok(Self {
             driver,
             context,
+            device: expected_device,
             handle: handle as usize,
             is_green_ctx,
         })
