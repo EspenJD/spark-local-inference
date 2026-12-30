@@ -178,6 +178,8 @@ pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
 pub const CUDA_ERROR_INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
 pub const CUDA_ERROR_OUT_OF_MEMORY: c_int = 2;
+/// `CUDA_ERROR_NO_DEVICE`: no CUDA-capable device is detected or visible.
+pub const CUDA_ERROR_NO_DEVICE: c_int = 100;
 /// `CUDA_ERROR_INVALID_CONTEXT`: context is invalid or incompatible with the operation.
 pub const CUDA_ERROR_INVALID_CONTEXT: c_int = 201;
 /// `CUDA_ERROR_INVALID_HANDLE`: resource or stream handle is invalid for the operation.
@@ -436,6 +438,7 @@ driver! {
     context_set: "cuCtxSetCurrent"(Handle);
     context_pop: "cuCtxPopCurrent_v2"(*mut Handle);
     context_get: "cuCtxGetCurrent"(*mut Handle);
+    context_device: "cuCtxGetDevice"(*mut c_int);
     context_sync: "cuCtxSynchronize"();
     context_destroy: "cuCtxDestroy_v2"(Handle);
     ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange"(*mut c_int, *mut c_int);
@@ -563,7 +566,6 @@ impl Driver {
 
     /// Enumerate visible devices in CUDA ordinal order without creating a context.
     pub fn visible_device_uuids(&self) -> Result<Vec<[u8; 16]>> {
-        const CUDA_ERROR_NO_DEVICE: c_int = 100;
         let mut count = 0;
         let mut uuids = Vec::new();
         // SAFETY: These calls use live entrypoints and valid output storage.

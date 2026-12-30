@@ -196,8 +196,8 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        d2h_tail_fence: Option<&DeviceBuffer>,
         copy_gate: Option<&TimedGate<'_>>,
-        fence: Option<&mut TailFence>,
         job: &Job,
         window: &Window,
     ) -> Result<u64> {
@@ -220,8 +220,8 @@ impl RankCodec {
                 layout,
                 stream,
                 event,
+                d2h_tail_fence,
                 copy_gate,
-                fence,
                 job,
                 window,
                 &mut stats,
@@ -265,8 +265,8 @@ impl RankCodec {
         layout: &RankLayout,
         stream: &Stream,
         event: &Event,
+        d2h_tail_fence: Option<&DeviceBuffer>,
         copy_gate: Option<&TimedGate<'_>>,
-        mut fence: Option<&mut TailFence>,
         job: &Job,
         window: &Window,
         stats: &mut DecodeStats,
@@ -513,8 +513,8 @@ impl RankCodec {
                         stream,
                         event,
                         copy_gate,
-                        fence.as_deref_mut(),
                         Direction::Out,
+                        d2h_tail_fence,
                         &batch_spans,
                         &mut self.cpu.staging,
                     )?;
@@ -585,8 +585,8 @@ impl RankCodec {
                         stream,
                         event,
                         copy_gate,
-                        fence.as_deref_mut(),
                         Direction::Out,
+                        d2h_tail_fence,
                         &[(0, spans)],
                         &mut self.cpu.staging,
                     )?;
@@ -695,8 +695,8 @@ impl RankCodec {
             stream,
             event,
             copy_gate,
-            None,
             Direction::In,
+            None,
             batch_spans,
             &mut self.cpu.staging,
         )
@@ -775,8 +775,8 @@ impl RankCodec {
                 stream,
                 event,
                 copy_gate,
-                None,
                 Direction::In,
+                None,
                 &[(0, spans)],
                 &mut self.cpu.staging,
             )?;
@@ -1292,19 +1292,25 @@ fn gated_gpu_page_batch_cap(
     batch_cap.min((limit / page_bytes.max(1)).max(1))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
     copy_gate: Option<&TimedGate<'_>>,
-    fence: Option<&mut TailFence>,
     direction: Direction,
+    d2h_tail_fence: Option<&DeviceBuffer>,
     batch: &[(usize, S)],
     staging: &mut CpuStaging,
 ) -> Result<()> {
     let max_batch = copy_batch_limit_for_gate(direction, copy_gate.map(TimedGate::gate));
     let (host, pageable) = staging.host_address();
-    let mut copies = GatedCopies::new(stream, event, copy_gate, fence, direction, pageable);
+    let mut copies = GatedCopies::new(
+        stream,
+        event,
+        copy_gate,
+        direction,
+        pageable,
+        d2h_tail_fence,
+    );
     let mut dsts = Vec::new();
     let mut srcs = Vec::new();
     let mut lens = Vec::new();

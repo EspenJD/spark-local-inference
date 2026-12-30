@@ -1691,8 +1691,10 @@ pub struct CoreOptions {
 
     /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
     /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
-    /// on Windows uses at most 50% of unified memory. Greedy removes that ceiling and keeps
-    /// the usual reserves on all GPUs. Numeric limits replace those reserves.
+    /// on Windows starts at half of installed RAM, capped at 80% of initially free
+    /// unified memory. It can raise the budget in steps up to that cap to fit a
+    /// deployment or avoid weight offload. Greedy removes the ceiling and
+    /// keeps the usual reserves on all GPUs. Numeric limits replace those reserves.
     #[arg(
         long,
         allow_hyphen_values = true,
@@ -1858,9 +1860,9 @@ pub struct CoreOptions {
     pub prefix_cache_max_age: Option<std::time::Duration>,
 
     /// Share prefix checkpoints at `unix:PATH`, plain TCP `HOST:PORT`, or TLS `tls:HOST:PORT`.
-    /// Without a local tier, ranks in one process send uncompressed records directly to the pool
-    /// (or through a capture buffer when compression is enabled).
-    /// Across rank processes, a pool without a local tier only restores [default: not shared].
+    /// Without a local tier, uncompressed single-process and separate rank processes send records
+    /// directly to the pool; with compression enabled, single-process ranks use a capture buffer
+    /// and separate rank processes only restore [default: not shared].
     #[arg(long, value_name = "ADDRESS", value_parser = parse_pool_address,
         help_heading = "Prefix cache options")]
     pub prefix_cache_pool: Option<String>,
@@ -2236,6 +2238,7 @@ impl ServingOptions {
             kv_cache_limit: self.kv_cache_limit,
             kv_cache_extend: self.kv_cache_extend.unwrap_or_default(),
             memory_limit: self.memory_limit,
+            shared_ceiling: Default::default(),
             pool_vram_limit: self.pool_vram,
             pool_ram_limit: self.pool_ram,
             embedding_table_storage: self

@@ -51,9 +51,7 @@ mod codec;
 mod gpu_codec;
 pub(crate) use codec::SharedGpuCodecs;
 pub(crate) use gpu_codec::GpuRankCodec;
-use crate::cuda::{
-    D2H_TAIL_FENCE_BYTES, DeviceBuffer, Event, Stream, d2h_tail_fence_span,
-};
+use crate::cuda::{DeviceBuffer, Event, Stream};
 
 pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};
 
@@ -373,100 +371,6 @@ pub(super) fn drain_stream(stream: &Stream, event: &Event) {
     }
 }
 
-/// Scratch allocation and reusable batch arrays for same-stream trailing H2D
-/// reads after outbound D2H batches while PCIe Relaxed Ordering is active.
-/// Batch entries execute in undefined order, so every destination receives its
-/// own read into a disjoint 64-byte device slot.
-pub(super) struct TailFence {
-    scratch: DeviceBuffer,
-    slots: Vec<u64>,
-    tails: Vec<u64>,
-    counts: Vec<usize>,
-}
-
-fn plan_tail_fence_batch(
-    scratch_base: u64,
-    destinations: &[u64],
-    sizes: &[usize],
-    slots: &mut Vec<u64>,
-    tails: &mut Vec<u64>,
-    counts: &mut Vec<usize>,
-) -> Result<()> {
-    if destinations.len() != sizes.len() {
-        return Err(invalid(format!(
-            "tail fence arrays disagree: {} destinations, {} sizes",
-            destinations.len(),
-            sizes.len()
-        )));
-    }
-    if sizes.len() > BATCH_ENTRIES {
-        return Err(invalid(format!(
-            "tail fence batch has {} entries; at most {BATCH_ENTRIES} are allowed",
-            sizes.len()
-        )));
-    }
-    slots.clear();
-    tails.clear();
-    counts.clear();
-    for (&destination, &bytes) in destinations.iter().zip(sizes) {
-        let slot = scratch_base
-            .checked_add((slots.len() * D2H_TAIL_FENCE_BYTES) as u64)
-            .ok_or_else(|| invalid("tail fence scratch address overflowed"))?;
-        if let Some((tail, count)) = d2h_tail_fence_span(destination, bytes, slot)? {
-            slots.push(slot);
-            tails.push(tail);
-            counts.push(count);
-        }
-    }
-    Ok(())
-}
-
-impl TailFence {
-    fn allocate(stream: &Stream) -> Result<Self> {
-        Ok(Self {
-            scratch: stream.alloc_device(BATCH_ENTRIES * D2H_TAIL_FENCE_BYTES)?,
-            slots: Vec::with_capacity(BATCH_ENTRIES),
-            tails: Vec::with_capacity(BATCH_ENTRIES),
-            counts: Vec::with_capacity(BATCH_ENTRIES),
-        })
-    }
-
-    pub(super) fn open(stream: &Stream) -> Result<Option<Self>> {
-        if !stream.needs_d2h_tail_fence()? {
-            return Ok(None);
-        }
-        Ok(Some(Self::allocate(stream)?))
-    }
-
-    /// Queue one non-posted read of up to 64 trailing bytes per destination of
-    /// the outbound copy batch just issued on `stream`.
-    ///
-    /// # Safety
-    /// `destinations` and `sizes` describe that batch, and every destination
-    /// host range stays pinned and mapped until `stream` passes these reads.
-    unsafe fn after_batch(
-        &mut self,
-        stream: &Stream,
-        destinations: &[u64],
-        sizes: &[usize],
-    ) -> Result<()> {
-        plan_tail_fence_batch(
-            self.scratch.ptr(),
-            destinations,
-            sizes,
-            &mut self.slots,
-            &mut self.tails,
-            &mut self.counts,
-        )?;
-        if !self.counts.is_empty() {
-            // SAFETY: Slots are disjoint inside `scratch`, which outlives the
-            // stream's work; the caller keeps every destination host range mapped.
-            unsafe { stream.copy_batch(&self.slots, &self.tails, &self.counts)? };
-        }
-        Ok(())
-    }
-}
-
 /// Per-worker view of [`super::CopyEngineGate`] that accumulates time spent
 /// blocked waiting for peer-copy graphs to yield so active transfer timing
 /// excludes gate wait without changing call-site arity.
@@ -521,6 +425,10 @@ impl<'a> TimedGate<'a> {
     }
 }
 
+fn d2h_tail_fence_applies(direction: Direction, pageable: bool) -> bool {
+    direction == Direction::Out && !pageable
+}
+
 /// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
 /// coordination and automatic stream drain on error.
 ///
@@ -537,10 +445,11 @@ pub(super) struct GatedCopies<'a, 'g> {
     stream: &'a Stream,
     event: &'a Event,
     copy_gate: Option<&'a TimedGate<'g>>,
-    fence: Option<&'a mut TailFence>,
     priority: super::OffloadPriority,
     lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     pageable: Option<Direction>,
+    d2h_tail_fence: Option<&'a DeviceBuffer>,
+    d2h_tails: Vec<(u64, usize)>,
     needs_drain: bool,
 }
 
@@ -549,39 +458,66 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         stream: &'a Stream,
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'g>>,
-        fence: Option<&'a mut TailFence>,
         direction: Direction,
         pageable: bool,
+        d2h_tail_fence: Option<&'a DeviceBuffer>,
     ) -> Self {
-        Self::with_lease(stream, event, copy_gate, fence, direction, pageable, None)
+        Self::with_lease(
+            stream,
+            event,
+            copy_gate,
+            direction,
+            pageable,
+            d2h_tail_fence,
+            None,
+        )
     }
 
     pub(super) fn with_lease(
         stream: &'a Stream,
         event: &'a Event,
         copy_gate: Option<&'a TimedGate<'g>>,
-        fence: Option<&'a mut TailFence>,
         direction: Direction,
         pageable: bool,
+        d2h_tail_fence: Option<&'a DeviceBuffer>,
         lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
     ) -> Self {
         Self {
             stream,
             event,
             copy_gate,
-            // Only pinned copies into host memory need trailing PCIe reads; pageable
-            // copies use driver-staged directional copies and have no device alias.
-            fence: fence.filter(|_| direction == Direction::Out && !pageable),
             priority: offload_priority(direction),
             lease,
             pageable: pageable.then_some(direction),
+            d2h_tail_fence: d2h_tail_fence_applies(direction, pageable)
+                .then_some(d2h_tail_fence)
+                .flatten(),
+            d2h_tails: Vec::new(),
             needs_drain: false,
         }
     }
 
-    /// # Safety
-    /// Same contract as [`Self::batch`].
-    unsafe fn enqueue(
+    fn flush_d2h_tails(&mut self) -> Result<()> {
+        let tails = std::mem::take(&mut self.d2h_tails);
+        let Some(fence) = self.d2h_tail_fence else {
+            return Ok(());
+        };
+        if tails.is_empty() {
+            return Ok(());
+        }
+        let fences = crate::cuda::distinct_d2h_tail_fences(&tails, fence.ptr())?;
+        for (tail, count) in fences {
+            // SAFETY: Every recorded destination range was passed to `batch`
+            // and remains mapped until `self.event` completes; `fence` lives on
+            // `RankWorker` until stream drain.
+            unsafe {
+                crate::cuda::flush_d2h_tail_uva(self.stream, fence, tail, count)?;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn issue_batch(
         &mut self,
         destinations: &[u64],
         sources: &[u64],
@@ -604,12 +540,17 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
                 }
             }
         } else {
-            // SAFETY: Guaranteed by the caller for both the copies and their tail reads.
             unsafe {
                 self.stream.copy_batch(destinations, sources, sizes)?;
-                if let Some(fence) = self.fence.as_deref_mut() {
-                    fence.after_batch(self.stream, destinations, sizes)?;
-                }
+            }
+            if self.d2h_tail_fence.is_some() {
+                self.d2h_tails.extend(
+                    destinations
+                        .iter()
+                        .copied()
+                        .zip(sizes.iter().copied())
+                        .filter(|&(_, size)| size > 0),
+                );
             }
         }
         Ok(())
@@ -633,13 +574,15 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             }
             let result = (|| -> Result<()> {
                 unsafe {
-                    self.enqueue(destinations, sources, sizes)?;
+                    self.issue_batch(destinations, sources, sizes)?;
                 }
+                self.flush_d2h_tails()?;
                 self.stream.record(self.event)?;
                 self.event.synchronize()?;
                 Ok(())
             })();
             if result.is_err() {
+                self.d2h_tails.clear();
                 drain_stream(self.stream, self.event);
             }
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
@@ -650,7 +593,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         } else {
             self.needs_drain = true;
             unsafe {
-                self.enqueue(destinations, sources, sizes)?;
+                self.issue_batch(destinations, sources, sizes)?;
             }
             Ok(())
         }
@@ -665,6 +608,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
         mut self,
     ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'g>>> {
         if self.copy_gate.is_none() {
+            self.flush_d2h_tails()?;
             self.stream.record(self.event)?;
             self.event.synchronize()?;
         }
@@ -694,7 +638,7 @@ struct RankWorker {
     copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
-    fence: Option<TailFence>,
+    d2h_tail_fence: Option<DeviceBuffer>,
     descriptors: Vec<Descriptor>,
     destinations: Vec<u64>,
     sources: Vec<u64>,
@@ -719,12 +663,7 @@ impl RankWorker {
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
-        let pageable = part.as_ref().is_some_and(RankPart::pageable);
-        let fence = if pageable {
-            None
-        } else {
-            TailFence::open(&stream)?
-        };
+        let d2h_tail_fence = stream.alloc_d2h_tail_fence()?;
         let codec = decode
             .map(|counters| {
                 codec::RankCodec::new(
@@ -733,7 +672,7 @@ impl RankWorker {
                     &stream,
                     &event,
                     &geometry,
-                    pageable,
+                    part.as_ref().is_some_and(RankPart::pageable),
                     counters,
                     gpu_cubin.as_deref().map(Vec::as_slice),
                     shared_gpu.as_ref(),
@@ -758,7 +697,7 @@ impl RankWorker {
             copy_gate,
             stream,
             event,
-            fence,
+            d2h_tail_fence,
             descriptors: Vec::with_capacity(window),
             destinations: Vec::with_capacity(BATCH_ENTRIES),
             sources: Vec::with_capacity(BATCH_ENTRIES),
@@ -785,8 +724,8 @@ impl RankWorker {
                     &self.layout,
                     &self.stream,
                     &self.event,
+                    self.d2h_tail_fence.as_ref(),
                     copy_gate,
-                    self.fence.as_mut(),
                     job,
                     window,
                 );
@@ -811,9 +750,9 @@ impl RankWorker {
             &self.stream,
             &self.event,
             copy_gate,
-            self.fence.as_mut(),
             job.direction,
             self.part.as_ref().is_some_and(RankPart::pageable),
+            self.d2h_tail_fence.as_ref(),
             initial_lease,
         );
         let mut start = 0;
@@ -2961,169 +2900,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
-    #[test]
-    fn tail_fence_batch_plan_builds_disjoint_slots_and_validates_bounds() {
-        let scratch = 0x4000_0000u64;
-        let mut slots = Vec::new();
-        let mut tails = Vec::new();
-        let mut counts = Vec::new();
-
-        plan_tail_fence_batch(
-            scratch,
-            &[0x1000_0000, 0x2000_0000, 0x3000_0000],
-            &[16, 0, 1024],
-            &mut slots,
-            &mut tails,
-            &mut counts,
-        )
-        .unwrap();
-        assert_eq!(slots, vec![scratch, scratch + D2H_TAIL_FENCE_BYTES as u64]);
-        assert_eq!(tails, vec![0x1000_0000, 0x3000_0000 + 1024 - 64]);
-        assert_eq!(counts, vec![16, 64]);
-
-        // Reusing the scratch vectors clears previous entries rather than appending.
-        plan_tail_fence_batch(
-            scratch,
-            &[0x5000_0000],
-            &[64],
-            &mut slots,
-            &mut tails,
-            &mut counts,
-        )
-        .unwrap();
-        assert_eq!(slots, vec![scratch]);
-        assert_eq!(tails, vec![0x5000_0000]);
-        assert_eq!(counts, vec![64]);
-
-        // Mismatched lengths, excess entries, null destinations, and null scratch fail closed.
-        assert!(
-            plan_tail_fence_batch(scratch, &[0x1000], &[64, 64], &mut slots, &mut tails, &mut counts)
-                .is_err()
-        );
-        let too_many_dst = vec![0x1000u64; BATCH_ENTRIES + 1];
-        let too_many_len = vec![64usize; BATCH_ENTRIES + 1];
-        assert!(
-            plan_tail_fence_batch(
-                scratch,
-                &too_many_dst,
-                &too_many_len,
-                &mut slots,
-                &mut tails,
-                &mut counts,
-            )
-            .is_err()
-        );
-        assert!(plan_tail_fence_batch(scratch, &[0], &[64], &mut slots, &mut tails, &mut counts).is_err());
-        assert!(plan_tail_fence_batch(0, &[0x1000], &[64], &mut slots, &mut tails, &mut counts).is_err());
-    }
-
-    /// Every byte of an outbound batch is in host memory when its event completes,
-    /// also under PCIe Relaxed Ordering. The same batches without tail reads run
-    /// as a control: their stale count is printed, not asserted.
-    #[cfg(feature = "runtime-core")]
-    #[test]
-    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
-    fn outbound_batches_are_complete_when_their_event_is() {
-        use crate::runtime_core::driver::Driver;
-        const PATTERNS: usize = 4;
-        const ROUNDS: usize = 500;
-        let driver = Driver::load().unwrap();
-        let mut context = std::ptr::null_mut();
-        let mut device = 0;
-        unsafe {
-            driver.check("cuInit", (driver.init)(0)).unwrap();
-            driver
-                .check("cuDeviceGet", (driver.device)(&mut device, 0))
-                .unwrap();
-            driver
-                .check(
-                    "cuCtxCreate_v2",
-                    (driver.context_create)(&mut context, 0, device),
-                )
-                .unwrap();
-        }
-        {
-            let stream = Stream::open_lowest_priority(context as usize, 0).unwrap();
-            let event = stream.event().unwrap();
-            let expected_open = stream.needs_d2h_tail_fence().unwrap();
-            assert_eq!(TailFence::open(&stream).unwrap().is_some(), expected_open);
-            let mut fence = TailFence::allocate(&stream).unwrap();
-            for (entries, bytes) in [
-                (1, 4 << 20),
-                (16, 1 << 10),
-                (256, 16 << 10),
-                (BATCH_ENTRIES, 1 << 10),
-            ] {
-                let batch = entries * bytes;
-                // Small batches finish fast and race their event most often: check them more.
-                let rounds = ROUNDS * ((4 << 20) / batch).max(1);
-                let word = |pattern: usize, index: usize| ((pattern as u64 + 1) << 40) | index as u64;
-                let device_patterns = stream.alloc_device(batch * PATTERNS).unwrap();
-                let mut host = stream.mapped_host_buffer(batch).unwrap();
-                for pattern in 0..PATTERNS {
-                    for (index, slot) in host.bytes_mut().chunks_exact_mut(8).enumerate() {
-                        slot.copy_from_slice(&word(pattern, index).to_ne_bytes());
-                    }
-                    let base = device_patterns.ptr() + (pattern * batch) as u64;
-                    unsafe { stream.upload(base as usize, &host, 0, batch) }.unwrap();
-                    stream.synchronize().unwrap();
-                }
-                let host_device = stream.mapped_address(&host).unwrap() as u64;
-                let destinations: Vec<u64> = (0..entries)
-                    .map(|entry| host_device + (entry * bytes) as u64)
-                    .collect();
-                let sizes = vec![bytes; entries];
-                for use_fence in [false, true] {
-                    let (mut stale_batches, mut stale_words) = (0usize, 0usize);
-                    let mut copying = Duration::ZERO;
-                    for round in 0..rounds {
-                        let pattern = round % PATTERNS;
-                        let base = device_patterns.ptr() + (pattern * batch) as u64;
-                        let sources: Vec<u64> = (0..entries)
-                            .map(|entry| base + (entry * bytes) as u64)
-                            .collect();
-                        let started = Instant::now();
-                        let mut copies = GatedCopies::new(
-                            &stream,
-                            &event,
-                            None,
-                            use_fence.then_some(&mut fence),
-                            Direction::Out,
-                            false,
-                        );
-                        // SAFETY: Both allocations outlive `finish`, which waits for the copies.
-                        unsafe { copies.batch(&destinations, &sources, &sizes) }.unwrap();
-                        copies.finish().unwrap();
-                        copying += started.elapsed();
-                        // Newest destinations first: they are the ones that can still be in flight.
-                        let words = batch / 8;
-                        let stale = (0..words)
-                            .rev()
-                            .filter(|&index| {
-                                let at = (host.address() + index * 8) as *const u64;
-                                // SAFETY: `index` is inside the pinned buffer.
-                                let copied = unsafe { at.read_volatile() };
-                                copied != word(pattern, index)
-                            })
-                            .count();
-                        stale_batches += usize::from(stale != 0);
-                        stale_words += stale;
-                    }
-                    eprintln!(
-                        "{entries} x {bytes} B, tail reads {use_fence}: {stale_batches} of {rounds} batches stale ({stale_words} words), {:.1} us per batch",
-                        copying.as_secs_f64() * 1e6 / rounds as f64
-                    );
-                    assert!(!use_fence || stale_batches == 0);
-                }
-            }
-        }
-        unsafe {
-            driver
-                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
-                .unwrap();
-        }
-    }
-
     #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires FLARE_OFFLOAD_TEST_CORE naming an exported core and a free GPU 0"]
@@ -3943,6 +3719,33 @@ mod tests {
                 (3, false),
                 (5, false),
                 (4, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn gated_copies_fence_selection_matches_pinned_outbound_only() {
+        assert!(!d2h_tail_fence_applies(Direction::In, false));
+        assert!(!d2h_tail_fence_applies(Direction::Out, true));
+        assert!(d2h_tail_fence_applies(Direction::Out, false));
+
+        // Adjacent descriptors in one unordered `cuMemcpyBatchAsync_v2` call or
+        // across sequential ungated batches keep separate trailing 64-byte fences.
+        let descriptors = [
+            (0x4000u64, 1024usize),
+            (0x2000, 2048),
+            (0x1000, 4096),
+            (0x8000, 512),
+            (0x9000, 0),
+        ];
+        let fences = crate::cuda::distinct_d2h_tail_fences(&descriptors, 0xdead_beef).unwrap();
+        assert_eq!(
+            fences,
+            vec![
+                (0x4000 + 1024 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x2000 + 2048 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x1000 + 4096 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
+                (0x8000 + 512 - crate::cuda::D2H_TAIL_FENCE_BYTES as u64, 64),
             ]
         );
     }

@@ -190,9 +190,12 @@ after model closure uses the full file-transfer budget.
 Rank transfers borrow established control and fabric sockets exclusively,
 retaining their Python owners until all native workers join (including error
 and cancellation paths) and returning authenticated sequence counters for
-Python to restore. Linux bulk I/O uses `O_DIRECT` + `io_uring` (Windows uses
-unbuffered overlapped I/O) to bypass the page cache; unaligned ranges use
-aligned scratch reads, and direct-I/O errors fail the export.
+Python to restore. Linux export workers issue batches with `io_uring` on
+`O_DIRECT` descriptors. If ring creation returns `EPERM`, `EACCES`, or `ENOSYS`,
+the worker uses synchronous `pread` and `pwrite` on the same direct descriptors.
+Other setup errors and transfer errors fail the export. Workers never resubmit
+an in-flight batch through a different interface. Windows uses unbuffered
+overlapped I/O. Unaligned ranges use aligned scratch reads.
 
 Publication verifies source bytes and cached objects before reuse. Engram
 weight and scale planes resolve across up to eight workers largest-first,
@@ -205,8 +208,9 @@ creation; object installation, staging links, and location records serialize.
 `--no-weights` requires exact cached weight and tuned-weight payloads while
 allowing updated executable and initial-state payloads. Temporary uncompressed
 cubin/graph spans during rank assembly skip standalone digests and per-file
-`fsync` because executable sealing compresses, hashes, and syncs each rank
-archive before publication. Native stderr progress reports capture,
+`fsync` because executable sealing compresses each rank archive in bounded
+parallel zstd waves and streams, hashes, and syncs it in a single pass before
+publication. Native stderr progress reports capture,
 publication, and combination phases independently of Python; byte totals count
 plaintext executable or source-occurrence bytes rather than physical disk I/O.
 
@@ -355,9 +359,10 @@ addresses under three NVIDIA driver behaviors (characterized on driver
   `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE`)
   immediately below and above each merged recorded fixed interval (device
   reservations page-aligned outward, and fixed `Memory::MappedHost` ranges
-  aligned outward to at least 2 MiB for standard Linux CUDA VMM granules, since
-  `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`) before
-  loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
+  aligned outward to at least 32 MiB—covering both standard 2 MiB native Linux
+  CUDA VMM granules and WSL2's 32 MiB internal host-VMM reservation blocks,
+  since `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`)
+  before loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
   (observed on CUDA 13.2 / driver 620.85.02), OS VMAs already mapped during
   `cuInit(0)` are excluded from subsequent `cuMemAddressReserve` calls even
   after `munmap`; bracketing only the exterior edges avoids mapping the
@@ -600,9 +605,18 @@ Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
 and any unified-memory host reserves across three probed device memory classes
 (`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
 hosts ([Windows RTX Spark](windows.md)), automatic sizing without
-`--memory-limit` caps combined host and device usage at half of CUDA-visible
-memory across the host's integrated ranks, caps automatic concurrency at 4
-(versus 8 on `unified_dedicated` and `max_active` on `discrete`), and bounds
+`--memory-limit` starts the combined host and device budget at half of
+installed RAM, capped at 80% of initially free unified memory. When Windows
+cannot report installed RAM, the budget starts at half of free memory.
+
+When single-host selection would offload weights, Helios retries resident
+deployments at higher fractions of free unified memory up to 80%. If no
+deployment fits initially, the retries also consider offload deployments.
+Placement, embedding tiering, and cache sizing use the same policy. The
+loader computes the budget before context creation and charges observed
+allocations against it. Both the default and raised budgets cap automatic
+concurrency at 4
+(versus 8 on `unified_dedicated` and `max_active` on `discrete`) and bound
 `--kv-cache-limit auto` to `max_sequence_tokens + (active - 1) *
 min(max_sequence_tokens, 32,768)` tokens plus draft pages. Automatic concurrency
 sheds down to 2 slots to preserve full sequence length (or 131,072 KV tokens on
@@ -784,7 +798,8 @@ its physical allocation. Growing creates one physical allocation per chunk,
 maps it behind every alias at offset zero, grants device and peer access, and
 zeroes it through the KV mapping; a grow that runs out of device memory
 unmaps every staged alias and leaves the pool unchanged, and any other CUDA
-failure poisons the controller. When the minimum capacity equals the startup
+failure poisons the controller (retaining staged peer mappings on an
+unconfirmed drain). When the minimum capacity equals the startup
 page count, no chunk can be unmapped. Such layouts, integrated GPUs, and
 multi-host clusters report `supported: false` for `GET /v1/cache/capacity`
 and reject live resizing. The scheduler withholds the hole's pages and every
@@ -848,7 +863,15 @@ context (201) or invalid handle (400) permits one null-stream retry with the
 compute context still current. Missing or failed required queries reject the
 load. If setting a kernel-node attribute or instantiating a partitioned graph returns
 `CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
-partition geometry. This status does not trigger an occupancy retry.
+partition geometry. This status does not trigger an occupancy retry. On physical
+GB10 (SM121, 48 SMs, driver `580.196.07` / CUDA 13.0 driver API),
+`cuDeviceGetDevResource` reports `minSmPartitionSize = 8` and
+`smCoscheduledAlignment = 8`; count-split two-way (`40 + 8`) and three-way
+(`32 + 8 + 8`) partitions retain `compute_coscheduled_alignment = 8`, pass all
+eight `persistent_worker` Green Context CUDA tests, report full cluster-4
+occupancy (`20` and `16` active clusters respectively) with live cluster-4
+launches, and raise 40-SM cluster-8 occupancy from `8` to `9` under
+`CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`.
 
 Cooperative grid capacity in CTAs is `blocks_per_sm * usable_sms`, where
 `usable_sms = available_sms - kernel.reserve_sms` (`reserve_sms > 0` is valid
@@ -922,9 +945,14 @@ alignment-mismatched spans, and strided initializers read through per-worker
 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
 `cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
 mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
-device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
-pre-faulting run only when Linux transparent huge page policy is non-blocking
-(matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
+device weight uploads. Fixed `MappedHost` spans round outward to the serving
+kernel's page size before coalescing so a core exported on a smaller-page host
+maps on a larger-page kernel; same-flag spans that then overlap or touch share
+one VMA and a single registration plan, and overlapping spans with different
+registration flags are rejected. Linux `MADV_HUGEPAGE` advice and ordered
+2 MiB-strided pre-faulting run only when Linux transparent huge page policy is
+non-blocking (matching `eos::map_host`). Host registration runs in `512 MiB`-aligned
+chunks
 (extending any cut that splits a `MappedHost` allocation to that allocation's
 page-aligned end before resynchronizing to the next `512 MiB` boundary, because
 CUDA graph memcpy nodes reject copies spanning adjacent host registrations)

@@ -192,7 +192,9 @@ clears `prefill_rate`, and leaves equal or downward transitions unchanged
 (later decode timing/acceptance updates leave physical prices intact until
 service occurs). Prefill normalizers read only the eligible prefill catalog
 (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`), excluding `MIXED` for
-`prompt_logprobs` and `deferred_prefill` requests. Among capacities giving a
+`prompt_logprobs` and `deferred_prefill` requests as well as any `MIXED` shape
+that does not declare the conditioning inputs required by a vision- or
+audio-conditioned prompt. Among capacities giving a
 request the same kind and prefill work, only the smallest measured capacity
 contributes. Among `MIXED` shapes giving it the same prefill work, a measured
 shape contributes only if no other measured shape with at most its rows,
@@ -859,7 +861,7 @@ resizable range stay mapped outside the hole.
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
-| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
+| `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables); an image request waiting for image preparation or a window handoff is skipped until it can run |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |

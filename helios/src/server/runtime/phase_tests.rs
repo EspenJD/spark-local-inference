@@ -292,6 +292,7 @@ impl Fixture {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup: true,
+                image_slot_required: None,
                 readmitted: false,
                 prompt_score_end: 0,
                 prompt_scored: 0,
@@ -377,11 +378,13 @@ fn gpu_prefix_histogram_counts_first_admission_after_image_capacity_rollbacks() 
         let _ = worker.admit().unwrap();
         assert_eq!(worker.pending.len(), 1);
         assert!(matches!(worker.pending[0].blocked, Some(AdmissionBlock::Capacity(_))));
-        // Admitting text changes capacity and wakes the waiting image once.
+        // Admitting text changes capacity and wakes the waiting image once. The retry repeats
+        // its prefix lookup only while an image slot is free.
+        let retries = u64::from(slots > 1);
         let stats = worker.scheduler.stats();
-        assert_eq!(stats.cache_lookups - before.cache_lookups, 4);
-        assert_eq!(stats.host_lookups - before.host_lookups, 4);
-        assert_eq!(stats.cache_hits - before.cache_hits, 3);
+        assert_eq!(stats.cache_lookups - before.cache_lookups, 3 + retries);
+        assert_eq!(stats.host_lookups - before.host_lookups, 3 + retries);
+        assert_eq!(stats.cache_hits - before.cache_hits, 2 + retries);
         let report = worker.metrics.render();
         assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
         assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 1\n"));
@@ -19036,6 +19039,585 @@ fn handle_sleep_and_wake_multihost_async_transfers_barrier_ordering_and_fail_clo
     assert!(!health.load(Ordering::Acquire));
 }
 
+#[test]
+fn handle_wake_invalidates_grammar_delivery_and_input_mask_caches() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct ToggleOomSleep {
+        status: Mutex<SleepStatus>,
+        fail_next_wake: AtomicBool,
+    }
+    impl SleepController for ToggleOomSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            *self.status.lock().unwrap()
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            *self.status.lock().unwrap() = SleepStatus {
+                is_sleeping: true,
+                level: Some(level.as_u8()),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+                warm_sleep_prefixes: 0,
+            };
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            if self.fail_next_wake.swap(false, Ordering::AcqRel) {
+                return Err(Error::admission(AdmissionError::Capacity, "synthetic OOM"));
+            }
+            *self.status.lock().unwrap() = SleepStatus::default();
+            Ok(WakeOutcome {
+                restored_bytes: 1 << 30,
+            })
+        }
+    }
+
+    struct IdleWakeExecutor(ExecutionManifest);
+    impl RuntimeExecutor for IdleWakeExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let words = fixture.config.contract.vocabulary.div_ceil(32);
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: words,
+        commit_token_capacity: 4,
+        readiness_interval: None,
+    };
+    let gd_controller =
+        crate::grammar_delivery::Controller::new_for_test(gd_desc, 4, 4).unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: gd_controller.clone(),
+        rank: 0,
+        event: 0,
+    });
+    worker.grammar_delivery = Some(gd_controller.clone());
+
+    let mock_sleep = Arc::new(ToggleOomSleep {
+        status: Mutex::new(SleepStatus::default()),
+        fail_next_wake: AtomicBool::new(true),
+    });
+    *worker.sleep_controller.lock().unwrap() = Some(mock_sleep.clone());
+
+    // Run one request through Init -> Prefill -> Snapshot -> two Decode steps so
+    // Inputs::unconstrained_masks populates and hits cache before sleep.
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3], 3);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step1 = planned(&mut worker, GraphKind::Decode, 4);
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "sampling_grammar_mask"),
+        "first unconstrained decode must upload sampling_grammar_mask"
+    );
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step1, 4, Some(4)))
+        .unwrap();
+    let step2 = planned(&mut worker, GraphKind::Decode, 5);
+    assert!(
+        !worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .uploads()
+            .iter()
+            .any(|u| u.buffer == "sampling_grammar_mask"),
+        "second unconstrained decode must hit Inputs unconstrained_masks cache"
+    );
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step2, 5, Some(5)))
+        .unwrap();
+    worker.retire(&[step2.lanes[0].request]).unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "Inputs unconstrained_masks cache must be populated before sleep"
+    );
+
+    let mut executor = IdleWakeExecutor(manifest);
+
+    // Sleep -> failed OOM wake rollback must leave caches untouched.
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    rx_rep.recv().unwrap().unwrap();
+    assert_eq!(gd_controller.device_reset_epoch(), 0);
+
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(gd_controller.device_reset_epoch(), 0);
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "failed OOM wake rollback must leave Inputs unconstrained_masks cache intact"
+    );
+
+    // Successful wake invalidates both grammar_delivery and Inputs unconstrained mask caches
+    // immediately (before any subsequent graph runs).
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Wake {
+                mode: crate::execution::WakeMode::Blocking,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    rx_rep.recv().unwrap().unwrap();
+    assert_eq!(gd_controller.device_reset_epoch(), 1);
+    assert_eq!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count(),
+        0,
+        "successful wake must clear Inputs unconstrained_masks immediately"
+    );
+}
+
+#[test]
+fn handle_sleep_rollback_invalidates_device_caches_after_waking_peers() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct RejectingSleep;
+    impl SleepController for RejectingSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            Err(Error::admission(
+                AdmissionError::Capacity,
+                "synthetic rank-0 sleep OOM",
+            ))
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+    }
+
+    struct MultiHostRollbackExecutor {
+        manifest: ExecutionManifest,
+        peer_sleeps: Arc<AtomicUsize>,
+        peer_wakes: Arc<AtomicUsize>,
+    }
+    impl RuntimeExecutor for MultiHostRollbackExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            self.peer_sleeps.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1 << 30,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            }))
+        }
+        fn wake_peers(
+            &mut self,
+            _current_level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<WakeOutcome>> {
+            self.peer_wakes.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(WakeOutcome {
+                restored_bytes: 1 << 30,
+            }))
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let words = fixture.config.contract.vocabulary.div_ceil(32);
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: words,
+        commit_token_capacity: 4,
+        readiness_interval: None,
+    };
+    let gd_controller =
+        crate::grammar_delivery::Controller::new_for_test(gd_desc, 4, 4).unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: gd_controller.clone(),
+        rank: 0,
+        event: 0,
+    });
+    worker.grammar_delivery = Some(gd_controller.clone());
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(RejectingSleep));
+
+    // Populate Inputs::unconstrained_masks before multi-host sleep attempt.
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3], 3);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step1 = planned(&mut worker, GraphKind::Decode, 4);
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step1, 4, Some(4)))
+        .unwrap();
+    worker.retire(&[step1.lanes[0].request]).unwrap();
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "Inputs unconstrained_masks cache must be populated before sleep attempt"
+    );
+
+    let peer_sleeps = Arc::new(AtomicUsize::new(0));
+    let peer_wakes = Arc::new(AtomicUsize::new(0));
+    let mut executor = MultiHostRollbackExecutor {
+        manifest,
+        peer_sleeps: peer_sleeps.clone(),
+        peer_wakes: peer_wakes.clone(),
+    };
+
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(peer_sleeps.load(Ordering::Acquire), 1);
+    assert_eq!(peer_wakes.load(Ordering::Acquire), 1);
+    assert_eq!(
+        gd_controller.device_reset_epoch(),
+        1,
+        "multi-host sleep rollback waking peers must advance grammar_delivery device_reset_epoch"
+    );
+    assert_eq!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count(),
+        0,
+        "multi-host sleep rollback waking peers must clear Inputs unconstrained_masks immediately"
+    );
+}
+
+#[test]
+fn handle_sleep_peer_rejection_rollback_invalidates_device_caches() {
+    use crate::error::AdmissionError;
+    use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+    use std::time::Duration;
+
+    struct IdleSleep;
+    impl SleepController for IdleSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            unreachable!("rank-0 local sleep must not run when sleep_peers rolls back")
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+    }
+
+    struct PeerRejectingExecutor(ExecutionManifest);
+    impl RuntimeExecutor for PeerRejectingExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            _level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            // Simulates ParallelCoordinator::sleep_peers_inner waking an already-sleeping peer
+            // after a sibling peer rejected sleep with a recoverable OOM/admission error.
+            Err(Error::admission(
+                AdmissionError::Capacity,
+                "synthetic peer sleep OOM after sibling peer rollback",
+            ))
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let words = fixture.config.contract.vocabulary.div_ceil(32);
+    let gd_desc = crate::grammar_delivery::Descriptor {
+        mailbox_buffer: "gd_mailbox".into(),
+        row_mask_index_buffer: "gd_rmi".into(),
+        masks_buffer: "gd_masks".into(),
+        ready_event: "gd_ready".into(),
+        max_packed_rows: 4,
+        mask_words: words,
+        commit_token_capacity: 4,
+        readiness_interval: None,
+    };
+    let gd_controller =
+        crate::grammar_delivery::Controller::new_for_test(gd_desc, 4, 4).unwrap();
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: gd_controller.clone(),
+        rank: 0,
+        event: 0,
+    });
+    worker.grammar_delivery = Some(gd_controller.clone());
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(IdleSleep));
+
+    // Populate Inputs::unconstrained_masks before multi-host sleep attempt.
+    let (incoming, _gen) = fixture.incoming(vec![1, 2, 3], 3);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(1));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    let step1 = planned(&mut worker, GraphKind::Decode, 4);
+    worker
+        .complete(GraphKind::Decode, completion(&worker, &step1, 4, Some(4)))
+        .unwrap();
+    worker.retire(&[step1.lanes[0].request]).unwrap();
+    assert!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count()
+            > 0,
+        "Inputs unconstrained_masks cache must be populated before sleep_peers rollback"
+    );
+
+    let mut executor = PeerRejectingExecutor(manifest);
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level1,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(
+        gd_controller.device_reset_epoch(),
+        1,
+        "recoverable sleep_peers rollback must advance grammar_delivery device_reset_epoch"
+    );
+    assert_eq!(
+        worker
+            .inputs
+            .as_ref()
+            .unwrap()
+            .cached_unconstrained_mask_count(),
+        0,
+        "recoverable sleep_peers rollback must clear Inputs unconstrained_masks immediately"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
     use super::super::{HttpState, ServingRuntime, admit_generation_with_wake};
@@ -27514,4 +28096,300 @@ async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
     drop(state);
     drop(model);
     worker_handle.join().unwrap();
+}
+
+#[test]
+fn capacity_block_wakes_when_only_image_slot_availability_changes() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (mut incoming, _generation) = image_request(&fixture, vec![0; 70]);
+    assert_eq!(worker.scheduler.free_image_slot_count(), 1);
+    let saved_resources = AdmissionResources {
+        free_image_slots: worker.scheduler.free_image_slot_count() - 1,
+        ..AdmissionResources::snapshot(&worker.scheduler)
+    };
+    incoming.blocked = Some(AdmissionBlock::Capacity(saved_resources));
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert!(worker.pending.is_empty());
+}
+
+#[test]
+fn image_slot_pressure_does_not_repeat_host_store_lookups() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, first_generation) = image_request(&fixture, vec![0; 30]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert!(!worker.scheduler.has_available_image_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, waiting_generation) = image_request(&fixture, vec![0; 30]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    let lookups_after_first = fake_store(&mut worker).lookup_calls;
+    assert!(lookups_after_first > 0);
+    let host_lookups_after_first = worker.scheduler.stats().host_lookups;
+    let cache_lookups_after_first = worker.scheduler.stats().cache_lookups;
+    assert!(host_lookups_after_first > 0);
+    assert!(cache_lookups_after_first > 0);
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_image_slot());
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_after_first);
+    assert_eq!(
+        worker.scheduler.stats().host_lookups,
+        host_lookups_after_first
+    );
+    assert_eq!(
+        worker.scheduler.stats().cache_lookups,
+        cache_lookups_after_first
+    );
+
+    first_generation.cancelled.store(true, Ordering::Release);
+    let _ = worker.admit().unwrap();
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(
+        fake_store(&mut worker).lookup_calls,
+        lookups_after_first + 1
+    );
+    assert_eq!(
+        worker.scheduler.stats().host_lookups,
+        host_lookups_after_first + 1
+    );
+    assert_eq!(
+        worker.scheduler.stats().cache_lookups,
+        cache_lookups_after_first + 1
+    );
+    assert!(!worker.scheduler.has_available_image_slot());
+    drop(waiting_generation);
+}
+
+fn image_slot_fixture() -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 64,
+        max_images: 1,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend =
+        serde_json::from_str::<crate::model::contract::PreparedContract>(include_str!(
+            "../../../tests/support/contracts/qwen38.json"
+        ))
+        .unwrap()
+        .frontend;
+    fixture
+}
+
+fn image_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation) {
+    let (mut incoming, generation) = fixture.incoming(tokens, 2);
+    incoming.prompt.conditioned_inputs = vec![described_image(10..26, 0..16)];
+    (incoming, generation)
+}
+
+fn full_prompt_hit(fixture: &Fixture, tokens: &[u32]) -> flare_selene::HostHit {
+    let mut history = crate::cache::PrefixHistory::new(fixture.config.identity);
+    history.append(tokens, &[]).unwrap();
+    host_hit(&history, tokens.len() as u64)
+}
+
+#[test]
+fn queued_vision_request_readmits_when_checkpoint_publications_change() {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    assert!(!worker.scheduler.has_available_image_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_image_slot());
+    let lookups_before = fake_store(&mut worker).lookup_calls;
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+
+    unpinned_checkpoint(&mut worker, 0, 70);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications + 1);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Restore);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}
+
+#[test]
+fn queued_vision_request_readmits_when_its_pool_lookup_resolves() {
+    use flare_selene::pool::{Answer, LookupState};
+    use std::time::{Duration, Instant};
+
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+
+    let mut store = FakeStore::new(None);
+    store.pooled = true;
+    store.pending_tickets = true;
+    worker.attach_store(Some(Box::new(store)));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    worker.pending[0].pool_lookup_started = Some(Instant::now() - Duration::from_secs(1));
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+    assert!(matches!(
+        worker.pending[0].pool_lookup.as_ref().unwrap().state(),
+        LookupState::Pending
+    ));
+
+    fake_store(&mut worker).pool_hit = Some(full_prompt_hit(&fixture, &[0; 70]));
+    worker.pending[0]
+        .pool_lookup
+        .as_ref()
+        .unwrap()
+        .set_state(LookupState::Ready(Arc::new(Answer { candidates: vec![] })));
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}
+
+fn assert_queued_vision_request_readmits_after(
+    complete: impl FnOnce(&mut Worker<'_>, crate::cache::CheckpointId),
+) {
+    let fixture = image_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let stored_checkpoint = unpinned_checkpoint(&mut worker, 9, 70);
+    worker.scheduler.pin_checkpoint(stored_checkpoint).unwrap();
+    let publications = worker.scheduler.snapshot_publications();
+
+    let (first, _first_generation) = image_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation) = image_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert_eq!(worker.pending[0].image_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    fake_store(&mut worker).hit = Some(full_prompt_hit(&fixture, &[0; 70]));
+    complete(&mut worker, stored_checkpoint);
+    worker.service_store().unwrap();
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert_eq!(worker.pending.len(), 1);
+    assert!(worker.pending[0].blocked.is_none());
+    assert!(worker.pending[0].image_slot_required.is_none());
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert_eq!(worker.scheduler.snapshot_publications(), publications);
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_image_slot());
+    assert_eq!(fake_store(&mut worker).fetched.len(), 1);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Inbound);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+}
+
+#[test]
+fn queued_vision_request_readmits_after_a_successful_store_completion() {
+    assert_queued_vision_request_readmits_after(|worker, checkpoint| {
+        complete_store(worker, checkpoint, true);
+    });
+}
+
+#[test]
+fn queued_vision_request_readmits_after_a_successful_handoff_store() {
+    assert_queued_vision_request_readmits_after(|worker, checkpoint| {
+        let key = worker
+            .scheduler
+            .cache()
+            .checkpoint(checkpoint)
+            .unwrap()
+            .prefix();
+        fake_store(worker)
+            .events
+            .push_back(flare_selene::StoreEvent::HandoffStored {
+                checkpoint,
+                key,
+                result: Ok(1),
+            });
+    });
 }

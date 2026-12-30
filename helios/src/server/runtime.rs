@@ -780,6 +780,9 @@ struct Incoming {
     record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
+    /// Snapshot-publication generation when the last admission attempt marked
+    /// conditioned images that need an image slot.
+    image_slot_required: Option<u64>,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
     prompt_score_end: usize,
@@ -823,6 +826,7 @@ struct AdmissionResources {
     free_snapshots: usize,
     free_slots: usize,
     free_audio_slots: usize,
+    free_image_slots: usize,
     device_page_capacity: u32,
 }
 
@@ -836,6 +840,7 @@ impl AdmissionResources {
             free_snapshots: scheduler.free_snapshot_count(),
             free_slots: scheduler.free_slot_count(),
             free_audio_slots: scheduler.free_audio_slot_count(),
+            free_image_slots: scheduler.free_image_slot_count(),
             device_page_capacity: scheduler.device_page_capacity(),
         }
     }
@@ -1090,6 +1095,7 @@ impl Incoming {
             })
         {
             self.pool_lookup_started = None;
+            self.image_slot_required = None;
             if !self.is_group_follower() {
                 self.blocked = None;
             }
@@ -2447,7 +2453,13 @@ impl ModelRuntime {
                                 .filter(|g| g.kind == GraphKind::Mixed)
                                 .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
                                 .collect::<Vec<_>>(),
-                        )
+                        )?;
+                        let mixed_conditioning = crate::model::mixed_prompt_conditioning(
+                            &worker_config,
+                            executor.manifest(),
+                        )?;
+                        scheduler.set_mixed_prompt_conditioning(&mixed_conditioning);
+                        Ok(())
                     })
                     .and_then(|()| {
                         let mut scored = Vec::new();
@@ -2533,12 +2545,7 @@ impl ModelRuntime {
                     ) {
                         Ok(cache) => {
                             let restored = match cache.load(&mut scheduler) {
-                                Ok(n) => {
-                                    if n > 0 && log_to_stderr {
-                                        eprintln!("Scheduler graph costs restored: {n}");
-                                    }
-                                    n
-                                }
+                                Ok(n) => n,
                                 Err(error) => {
                                     if log_to_stderr {
                                         eprintln!(
@@ -3281,6 +3288,7 @@ impl ModelRuntime {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup,
+                image_slot_required: None,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -4680,7 +4688,19 @@ impl<'a> Worker<'a> {
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
         let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.sleep_peers(level, timeout)?;
+        let peer = match executor.sleep_peers(level, timeout) {
+            Ok(peer) => peer,
+            Err(err) => {
+                // `ParallelCoordinator::sleep_peers_inner` may wake already-sleeping peers on a
+                // recoverable peer rejection (`world >= 3`), zeroing their device mask buffers
+                // while rank zero stayed awake. Invalidate rank-0 upload-skip caches so resumed
+                // serving re-uploads unconstrained masks to every rank.
+                if matches!(err, Error::Admission(_)) {
+                    self.invalidate_wake_device_caches();
+                }
+                return Err(err);
+            }
+        };
         let local = match match host_vmm_chunk_bytes {
             Some(chunk_bytes) => controller.sleep_with_host_vmm(level, chunk_bytes),
             None => controller.sleep(level),
@@ -4712,6 +4732,9 @@ impl<'a> Worker<'a> {
                             ),
                         ));
                     }
+                    // Peers remapped and zeroed device buffers on wake; invalidate rank-0
+                    // host-side upload-skip caches so resumed serving re-uploads masks to peers.
+                    self.invalidate_wake_device_caches();
                 }
                 return Err(err);
             }
@@ -4750,6 +4773,17 @@ impl<'a> Worker<'a> {
             evicted_pages: reset.evicted_pages,
             warm_preserved_checkpoints: warm_prefixes,
         })
+    }
+
+    /// Invalidate host-side upload-skip caches (`grammar_row_mask_index`, `sampling_grammar_mask`)
+    /// after any local or remote rank wakes from VMM sleep and remaps/zeroes device buffers.
+    fn invalidate_wake_device_caches(&mut self) {
+        if let Some(grammar) = self.grammar_delivery.as_ref() {
+            grammar.invalidate_device_caches();
+        }
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_device_caches();
+        }
     }
 
     fn handle_wake<E: RuntimeExecutor>(
@@ -4846,6 +4880,7 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        self.invalidate_wake_device_caches();
         // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
         // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
         // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
@@ -6626,6 +6661,16 @@ impl<'a> Worker<'a> {
                 }
                 continue;
             }
+            if incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
+                && !self.scheduler.has_available_image_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                continue;
+            }
             let mut plan_refreshed = if let Some(store) =
                 self.store.as_mut().filter(|store| store.pooled())
             {
@@ -6845,6 +6890,11 @@ impl<'a> Worker<'a> {
                 .cloned()
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
+            incoming.image_slot_required = if inputs.is_empty() {
+                None
+            } else {
+                Some(self.scheduler.snapshot_publications())
+            };
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
@@ -8367,6 +8417,7 @@ impl<'a> Worker<'a> {
         // Selene key (preserving `ephemeral_branch_salt` for final cleanup).
         incoming.prompt.prefix_handoff = None;
         incoming.one_shot_mask = one_shot_mask;
+        incoming.image_slot_required = None;
         incoming.readmitted = true;
         // A request parked before committing any token has not started output
         // yet, so its wait through the park and readmission is queue time.
@@ -8750,6 +8801,7 @@ impl<'a> Worker<'a> {
         let mut requeued = Vec::new();
         let mut released = false;
         let mut fetched = false;
+        let mut prefix_availability_changed = false;
         for event in events {
             match event {
                 StoreEvent::Stored {
@@ -8759,6 +8811,7 @@ impl<'a> Worker<'a> {
                 } => {
                     match &result {
                         Ok(bytes) => {
+                            prefix_availability_changed = true;
                             self.scheduler.mark_checkpoint_host_resident(
                                 checkpoint,
                                 Some(estimate_restore_ns(*bytes)),
@@ -8805,6 +8858,7 @@ impl<'a> Worker<'a> {
                     match &result {
                         Ok(bytes) => {
                             if !is_ephemeral {
+                                prefix_availability_changed = true;
                                 self.scheduler.mark_checkpoint_host_resident(
                                     checkpoint,
                                     Some(estimate_restore_ns(*bytes)),
@@ -9000,6 +9054,15 @@ impl<'a> Worker<'a> {
         }
         for key in self.scheduler.take_reused() {
             store.reused(key);
+        }
+        if prefix_availability_changed || fetched {
+            for incoming in self
+                .pending
+                .iter_mut()
+                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+            {
+                incoming.image_slot_required = None;
+            }
         }
         if released || fetched {
             for incoming in self
@@ -9691,6 +9754,7 @@ impl<'a> Worker<'a> {
         }
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
+        incoming.image_slot_required = None;
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
@@ -10967,6 +11031,7 @@ mod tests {
             timings: Default::default(),
             record: Default::default(),
             host_lookup: true,
+            image_slot_required: None,
             readmitted: false,
             prompt_score_end: 0,
             prompt_scored: 0,
@@ -12170,7 +12235,7 @@ mod tests {
             Ok(vec![Vec::new(), vec![0]])
         })
         .unwrap();
-        assert_eq!(summary.as_deref(), Some("pool only, restores only"));
+        assert_eq!(summary.as_deref(), Some("pool only, direct GPU puts"));
 
         // After join_rank_zero: accepted for 1 peer, rejected for 2 peers.
         assert!(validate_rank_process_offload(Some(&peers_one), Some(&pool_binding)).is_ok());

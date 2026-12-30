@@ -217,6 +217,7 @@ impl ExecutableEncoding {
 pub struct LegacyVerified {
     pub(super) archive: Archive,
     pub(super) index: wire::ModelIndex,
+    shared_ceiling: super::policy::SharedMemoryCeiling,
     publisher: Publisher,
     official_source: String,
 }
@@ -226,6 +227,13 @@ pub struct AuthorizedCore {
 }
 
 impl AuthorizedCore {
+    pub fn shared_ceiling(&self) -> super::policy::SharedMemoryCeiling {
+        match &self.kind {
+            AuthorizedKind::Legacy { shared_ceiling, .. } => *shared_ceiling,
+            AuthorizedKind::Payload(core) => core.shared_ceiling,
+        }
+    }
+
     /// Whether this authorization verified supporting payloads and may enter a GPU loader.
     pub fn is_loadable(&self) -> bool {
         self.loadable
@@ -317,6 +325,7 @@ pub(super) enum AuthorizedKind {
     Legacy {
         archive: Archive,
         index: wire::ModelIndex,
+        shared_ceiling: super::policy::SharedMemoryCeiling,
     },
     Payload(PayloadAuthorizedCore),
 }
@@ -844,6 +853,7 @@ impl LegacyVerified {
         Ok(Self {
             archive,
             index,
+            shared_ceiling: Default::default(),
             publisher,
             official_source,
         })
@@ -888,6 +898,7 @@ impl LegacyVerified {
             kind: AuthorizedKind::Legacy {
                 archive: self.archive,
                 index: self.index,
+                shared_ceiling: self.shared_ceiling,
             },
             loadable,
         })
@@ -963,6 +974,10 @@ impl VerifiedCore {
             ),
         };
         Ok(super::plan::ServingProfile {
+            shared_ceiling: match self {
+                Self::Legacy(core) => core.shared_ceiling,
+                Self::Payload(core) => core.shared_ceiling,
+            },
             candidates: match self {
                 Self::Legacy(_) => &[],
                 Self::Payload(core) => &core.decisions,
@@ -1077,6 +1092,17 @@ impl VerifiedCore {
         deployment_id: &str,
         rank: Option<u32>,
     ) -> Result<Self> {
+        Self::open_deployment_id_with_tensor_parallel(path, publishers, deployment_id, None, rank)
+    }
+
+    /// Check the named deployment's authenticated size before opening ranks or companions.
+    pub fn open_deployment_id_with_tensor_parallel(
+        path: &Path,
+        publishers: &[Publisher],
+        deployment_id: &str,
+        expected_tensor_parallel: Option<u32>,
+        rank: Option<u32>,
+    ) -> Result<Self> {
         let profiles = payload_publisher_profiles(publishers)?;
         let metadata = payload_reader::Metadata::open(path)?;
         let verified = payload_auth::verify_metadata(
@@ -1085,6 +1111,16 @@ impl VerifiedCore {
             payload_auth::Selection::Catalog,
         )?;
         let deployment = select_deployment_by_id(&verified, deployment_id)?;
+        if let Some(expected) = expected_tensor_parallel {
+            let body = verified.deployment_body(deployment)?;
+            let actual = crate::core::schema::effective_tensor_parallel(&body)
+                .ok_or_else(|| invalid("deployment has no ranks"))?;
+            if actual != expected {
+                return Err(invalid(format!(
+                    "deployment {deployment_id:?} has tensor-parallel size {actual}, not {expected}"
+                )));
+            }
+        }
         Self::open_selected(
             path,
             &profiles,
@@ -1139,7 +1175,9 @@ impl VerifiedCore {
     ) -> Result<(Self, Option<super::SelectedDeployment>)> {
         match crate::runtime_core::NativeResources::core_format(path)? {
             crate::runtime_core::CoreFormat::Legacy => {
-                Ok((Self::Legacy(LegacyVerified::open(path, publishers, rank)?), None))
+                let mut core = LegacyVerified::open(path, publishers, rank)?;
+                core.shared_ceiling = core.shared_ceiling.for_devices(&selection.devices);
+                Ok((Self::Legacy(core), None))
             }
             crate::runtime_core::CoreFormat::Payload => {
                 let rank_u32 = rank
@@ -1166,6 +1204,7 @@ impl VerifiedCore {
                     },
                 )?;
                 opened.decisions = decisions;
+                opened.shared_ceiling = chosen.shared_ceiling;
                 Ok((Self::Payload(opened), Some(chosen)))
             }
         }
@@ -1249,12 +1288,15 @@ impl VerifiedCore {
             let index = select_deployment(catalog, None)?;
             (catalog.verify_deployment(index, rank_u32)?, Vec::new(), None)
         };
-        let opened = PayloadVerifiedCore::open_metadata_only(
+        let mut opened = PayloadVerifiedCore::open_metadata_only(
             verified,
             locations,
             primary_tensors,
             decisions,
         )?;
+        if let Some(chosen) = &selected {
+            opened.shared_ceiling = chosen.shared_ceiling;
+        }
         Ok((Self::Payload(opened), selected))
     }
 
@@ -2632,6 +2674,7 @@ impl super::payload::Files for PayloadSource {
 
 /// An authenticated payload-format core with one prepared deployment adapted for the loader.
 pub struct PayloadVerifiedCore {
+    shared_ceiling: super::policy::SharedMemoryCeiling,
     decisions: Vec<super::plan::DeploymentDecision>,
     metadata: Option<payload_reader::Metadata>,
     locations: crate::core::schema::wire::LocationSet,
@@ -2965,6 +3008,7 @@ impl PayloadVerifiedCore {
         let (cores, license) = Self::build_cores_and_license(&verified, &placements)?;
         Ok(Self {
             decisions,
+            shared_ceiling: Default::default(),
             metadata: None,
             locations,
             verified,
@@ -3025,6 +3069,7 @@ impl PayloadVerifiedCore {
         let locations = metadata.locations.clone();
         Ok(Self {
             decisions: Vec::new(),
+            shared_ceiling: Default::default(),
             metadata: Some(metadata),
             locations,
             verified,
@@ -3509,6 +3554,7 @@ impl PayloadVerifiedCore {
     ) -> Result<PayloadAuthorizedCore> {
         let Self {
             decisions: _,
+            shared_ceiling,
             metadata,
             locations: _,
             verified,
@@ -3628,7 +3674,7 @@ impl PayloadVerifiedCore {
                 phase.finish(crate::core::progress::format_bytes(total));
             }
         }
-        Ok(PayloadAuthorizedCore { source, cores })
+        Ok(PayloadAuthorizedCore { source, cores, shared_ceiling })
     }
 }
 
@@ -3661,6 +3707,7 @@ impl PayloadAuthorizedCore {
 
 /// An accepted payload core ready to load one adapted rank.
 pub struct PayloadAuthorizedCore {
+    shared_ceiling: super::policy::SharedMemoryCeiling,
     source: PayloadSource,
     cores: Vec<super::format::Core>,
 }

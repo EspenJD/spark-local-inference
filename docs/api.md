@@ -684,8 +684,9 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   `invalid_request`), as do targets above the startup device KV capacity. A
   grow that runs out of device memory unmaps what it had mapped on every rank,
   keeps the previous pool, and returns HTTP 503 (`capacity_exhausted`); any
-  other CUDA failure while unmapping or mapping poisons the VMM controller and
-  returns HTTP 500. Resize requests serialize with sleep, wake, and other
+  other CUDA failure while unmapping or mapping poisons the VMM controller
+  (with staged peer mappings retained on an unconfirmed drain) and returns
+  HTTP 500. Resize requests serialize with sleep, wake, and other
   administration requests. As with `POST /v1/sleep`, a body read failure
   (HTTP 400), read timeout (HTTP 408), or oversized body (HTTP 413) returns
   `{"error": {"message": "...", "type": "invalid_request_error"}}` without
@@ -884,9 +885,10 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   boundaries, completing normally with the first call (reader-paced cancel;
   may increment `flare_requests_cancelled_total` and include opening tokens in
   token IDs/logprobs). Parallel tool results with unique IDs matching the
-  preceding assistant message reorder to call order (text+images together;
-  missing/duplicate/unknown IDs keep supplied order; never cross another
-  assistant message).
+  preceding assistant message reorder to call order with their images.
+  Named standalone results stay in place. An anonymous result without an ID,
+  a missing call ID, a duplicate ID or an unknown ID preserves arrival order
+  for the batch. Results never cross another assistant message.
 - **Strict function tools (`strict: true`) and custom tool grammars.**
   `strict: true` is supported on Chat Completions, Responses function tools, and
   Anthropic Messages client tools across DSML, Qwen/ChatML, GLM, TMLv0, and
@@ -1082,7 +1084,15 @@ Output items keep stable IDs across SSE and WebSocket events
 `response.failed`, and WebSocket `response.cancelled`; no `[DONE]`). Responses
 echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
-optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
+optional boolean `is_error`. A standalone `function_call_output` can omit
+`call_id` when it supplies a nonblank `name`. It remains a tool result without
+a matching call. A nonblank `namespace` qualifies the standalone name as
+`namespace__name`. Blank namespaces are rejected. An explicit `call_id`
+must be a string and pairs the result by ID regardless of `name`.
+Native DeepSeek renders the result content without a separate name field.
+For mixed standalone and paired results on Kimi K3 and K3.1, update the
+chat template in previously exported Cores to preserve paired tool names.
+Readable reasoning emits as `reasoning_text` with
 empty summary; opaque encrypted-only reasoning histories are rejected. Plaintext
 `agent_message` input items decode as user turns; `agent_message` items carrying
 `encrypted_content` are rejected.
@@ -1158,7 +1168,10 @@ supported.
   canonicalizes `-0.0` to `+0.0`, and hashes name + FP32 bits in declaration
   order into the prefix root so distinct values never share checkpoints (cores
   without declared core parameters hash only domain tag and core identity;
-  tracked items in [TODO.txt](TODO.txt)). Starting `flare run` (or
+  qualified on pre-exported SM120 cores via `tests/server/test_core_parameters.py`
+  and on SM121 (GB10) across `ignition export`, `tests/server/test_core_parameters.py`,
+  and live `flare run` serving with co-batched mixed-parameter `batch >= 2` waves
+  and prefix-cache isolation; SM103 is not yet qualified). Starting `flare run` (or
   `flare orbit run`) with repeatable `--core-parameter NAME=VALUE` replaces the
   default applied when a request omits `NAME` (and reported by
   `flare.core_parameters[].default`); explicit per-request values still win and
