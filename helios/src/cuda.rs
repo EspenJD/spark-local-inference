@@ -916,12 +916,21 @@ impl Stream {
         Ok(integrated != 0)
     }
 
+    /// Report whether pinned D2H copies on this stream require a trailing
+    /// non-posted H2D readback to drain posted PCIe Relaxed Ordering writes
+    /// before stream completion becomes visible to the CPU or peer devices.
+    /// Integrated GPUs, non-Linux hosts, and Linux hosts without PCIe Relaxed
+    /// Ordering active return `Ok(false)`.
+    pub(crate) fn needs_d2h_tail_fence(&self) -> Result<bool> {
+        Ok(detect_pcie_relaxed_ordering_d2h_fence() && !self.is_integrated(self.device)?)
+    }
+
     /// Allocate the 64-byte device-side PCIe Relaxed Ordering D2H tail-fence
     /// scratch buffer when running on a discrete Linux GPU with PCIe Relaxed
     /// Ordering enabled. Returns `Ok(None)` on integrated GPUs, non-Linux
     /// platforms, or Linux hosts without PCIe Relaxed Ordering active.
     pub(crate) fn alloc_d2h_tail_fence(&self) -> Result<Option<DeviceBuffer>> {
-        if detect_pcie_relaxed_ordering_d2h_fence() && !self.is_integrated(self.device)? {
+        if self.needs_d2h_tail_fence()? {
             Ok(Some(self.alloc_device(D2H_TAIL_FENCE_BYTES)?))
         } else {
             Ok(None)
@@ -1434,19 +1443,6 @@ impl Stream {
             (self.driver.download)(dst, src, nbytes, self.handle as Handle)
         })
     }
-
-    /// Issue a stream-ordered UVA copy (`cuMemcpyAsync`) between CUDA-addressable
-    /// pointers (device buffers, `cuMemHostGetDevicePointer` aliases, or VMM host
-    /// mappings).
-    ///
-    /// # Safety
-    /// `dst` and `src` must reference valid, non-overlapping ranges of at least
-    /// `nbytes` that stay mapped until this stream passes the copy.
-    pub(crate) unsafe fn copy_async_uva(&self, dst: u64, src: u64, nbytes: usize) -> Result<()> {
-        self.driver.check("cuMemcpyAsync", unsafe {
-            (self.driver.copy_async)(dst, src, nbytes, self.handle as Handle)
-        })
-    }
 }
 
 pub(crate) struct DeviceBuffer {
@@ -1850,50 +1846,127 @@ pub(crate) fn d2h_tail_fence_span(
     }
 }
 
-/// Compute distinct `(tail_addr, count)` PCIe Relaxed Ordering tail-fence reads
-/// for a slice of `(base, len)` D2H copy descriptors.
-///
-/// Every non-empty descriptor keeps its own trailing `min(len, 64)`-byte read
-/// in issue order; adjacent descriptors are never merged because
-/// `cuMemcpyBatchAsync_v2` can execute entries concurrently or out of order,
-/// and sequential ungated batches can target lower addresses after higher
-/// addresses. Only identical `(tail_addr, count)` pairs are deduplicated.
-pub(crate) fn distinct_d2h_tail_fences(
-    spans: &[(u64, usize)],
-    fence_device_ptr: u64,
-) -> Result<Vec<(u64, usize)>> {
-    let mut fences = Vec::with_capacity(spans.len());
-    let mut seen = std::collections::HashSet::with_capacity(spans.len());
-    for &(base, len) in spans {
-        let Some(fence_span) = d2h_tail_fence_span(base, len, fence_device_ptr)? else {
-            continue;
-        };
-        if seen.insert(fence_span) {
-            fences.push(fence_span);
-        }
-    }
-    Ok(fences)
+/// Scratch allocation and reusable batch arrays for same-stream trailing H2D
+/// reads after `copy_batch` calls while PCIe Relaxed Ordering is active on a
+/// discrete Linux GPU. Because `cuMemcpyBatchAsync_v2` can execute entries in
+/// arbitrary order, every destination receives its own trailing read into a
+/// disjoint 64-byte device slot.
+pub(crate) struct D2hTailFenceBatch {
+    scratch: DeviceBuffer,
+    slots: Vec<u64>,
+    tails: Vec<u64>,
+    counts: Vec<usize>,
 }
 
-fn flush_d2h_tail_with(
-    kind: &str,
-    fence: &DeviceBuffer,
-    base: u64,
-    len: usize,
-    copy: impl FnOnce(u64, usize) -> Result<()>,
+fn plan_d2h_tail_fence_batch(
+    scratch_base: u64,
+    destinations: &[u64],
+    sizes: &[usize],
+    slots: &mut Vec<u64>,
+    tails: &mut Vec<u64>,
+    counts: &mut Vec<usize>,
 ) -> Result<()> {
-    let Some((tail, count)) = d2h_tail_fence_span(base, len, fence.ptr())? else {
-        return Ok(());
-    };
-    copy(tail, count).map_err(|error| {
-        Error::Execution(ExecutionError::State(Failure::caused_by(
+    if destinations.len() != sizes.len() {
+        return Err(Error::execution(
+            ExecutionError::State,
             format!(
-                "flushing {count}-byte {kind} tail from {tail:#x} (span {len} bytes at {base:#x}) into fence {:#x}: {error}",
-                fence.ptr()
+                "D2H tail fence arrays disagree: {} destinations, {} sizes",
+                destinations.len(),
+                sizes.len()
             ),
-            error,
-        )))
-    })
+        ));
+    }
+    if sizes.len() > BATCH_ENTRIES {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "D2H tail fence batch has {} entries; at most {BATCH_ENTRIES} are allowed",
+                sizes.len()
+            ),
+        ));
+    }
+    slots.clear();
+    tails.clear();
+    counts.clear();
+    for (&destination, &bytes) in destinations.iter().zip(sizes) {
+        if bytes == 0 {
+            continue;
+        }
+        let offset = (slots.len() * D2H_TAIL_FENCE_BYTES) as u64;
+        let slot = scratch_base
+            .checked_add(offset)
+            .filter(|slot| slot.checked_add(D2H_TAIL_FENCE_BYTES as u64).is_some())
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "D2H tail fence scratch address overflowed",
+                )
+            })?;
+        if let Some((tail, count)) = d2h_tail_fence_span(destination, bytes, slot)? {
+            slots.push(slot);
+            tails.push(tail);
+            counts.push(count);
+        }
+    }
+    Ok(())
+}
+
+impl D2hTailFenceBatch {
+    /// Allocate the 256 KiB device scratch buffer and reusable batch arrays
+    /// unconditionally (for example, in live CUDA tests that exercise tail
+    /// fencing regardless of the host's relaxed-ordering setting).
+    pub(crate) fn allocate(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            scratch: stream.alloc_device(BATCH_ENTRIES * D2H_TAIL_FENCE_BYTES)?,
+            slots: Vec::with_capacity(BATCH_ENTRIES),
+            tails: Vec::with_capacity(BATCH_ENTRIES),
+            counts: Vec::with_capacity(BATCH_ENTRIES),
+        })
+    }
+
+    /// Allocate a batched tail fence when `stream.needs_d2h_tail_fence()?` is
+    /// true; returns `Ok(None)` on integrated GPUs, non-Linux hosts, or Linux
+    /// hosts without PCIe Relaxed Ordering active.
+    pub(crate) fn open(stream: &Stream) -> Result<Option<Self>> {
+        if !stream.needs_d2h_tail_fence()? {
+            return Ok(None);
+        }
+        Ok(Some(Self::allocate(stream)?))
+    }
+
+    /// Queue one batched non-posted read of up to 64 trailing bytes per
+    /// destination of the copy batch just issued on `stream`.
+    ///
+    /// # Safety
+    /// `destinations` and `sizes` describe that batch, and every destination
+    /// range stays mapped until `stream` passes these reads.
+    pub(crate) unsafe fn after_batch(
+        &mut self,
+        stream: &Stream,
+        destinations: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        plan_d2h_tail_fence_batch(
+            self.scratch.ptr(),
+            destinations,
+            sizes,
+            &mut self.slots,
+            &mut self.tails,
+            &mut self.counts,
+        )?;
+        if !self.counts.is_empty() {
+            // SAFETY: Every destination slot is disjoint inside `scratch`,
+            // which outlives `stream`'s work; the caller keeps every
+            // destination host range mapped until stream completion.
+            unsafe { stream.copy_batch(&self.slots, &self.tails, &self.counts)? };
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_ptr(&self) -> u64 {
+        self.scratch.ptr()
+    }
 }
 
 /// Drain posted PCIe device-to-host writes into coherent host memory before
@@ -1912,28 +1985,23 @@ pub(crate) unsafe fn flush_d2h_tail(
     host_base: u64,
     len: usize,
 ) -> Result<()> {
+    let Some((tail, count)) = d2h_tail_fence_span(host_base, len, fence.ptr())? else {
+        return Ok(());
+    };
     // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live pinned
     // host range and `fence` is a live `>= D2H_TAIL_FENCE_BYTES`-byte device
     // buffer retained until `stream` drains.
-    flush_d2h_tail_with("D2H", fence, host_base, len, |tail, count| unsafe {
+    unsafe {
         stream.copy_htod_async(fence.ptr(), tail as usize as *const c_void, count)
-    })
-}
-
-/// Same PCIe Relaxed Ordering D2H tail fence as [`flush_d2h_tail`], using
-/// `cuMemcpyAsync` for CUDA-addressable destination addresses (VMM `HOST_NUMA`
-/// parts, `cuMemHostGetDevicePointer` aliases, or mapped host pointers).
-pub(crate) unsafe fn flush_d2h_tail_uva(
-    stream: &Stream,
-    fence: &DeviceBuffer,
-    dst_base: u64,
-    len: usize,
-) -> Result<()> {
-    // SAFETY: Caller guarantees `[dst_base, dst_base + len)` is a live
-    // CUDA-addressable host range and `fence` is a live
-    // `>= D2H_TAIL_FENCE_BYTES`-byte device buffer retained until `stream` drains.
-    flush_d2h_tail_with("UVA D2H", fence, dst_base, len, |tail, count| unsafe {
-        stream.copy_async_uva(fence.ptr(), tail, count)
+    }
+    .map_err(|error| {
+        Error::Execution(ExecutionError::State(Failure::caused_by(
+            format!(
+                "flushing {count}-byte D2H tail from {tail:#x} (span {len} bytes at {host_base:#x}) into fence {:#x}: {error}",
+                fence.ptr()
+            ),
+            error,
+        )))
     })
 }
 
@@ -2468,42 +2536,116 @@ mod tests {
     }
 
     #[test]
-    fn distinct_d2h_tail_fences_preserves_adjacent_descriptors_and_dedups_identical_tails() {
-        let fence = 0xdead_beef;
-        assert!(distinct_d2h_tail_fences(&[(0x1000, 0), (0, 0)], fence).unwrap().is_empty());
+    fn d2h_tail_fence_batch_plan_builds_disjoint_slots_and_validates_bounds() {
+        let scratch = 0x4000_0000u64;
+        let mut slots = Vec::new();
+        let mut tails = Vec::new();
+        let mut counts = Vec::new();
 
-        // Adjacent descriptors from one unordered batch or across sequential
-        // ungated batches must each keep their own trailing 64-byte fence read;
-        // only identical `(tail, count)` pairs collapse.
-        let spans = [
-            (0x2000, 4096), // tail 0x2fc0..0x3000
-            (0x1000, 4096), // adjacent lower address: tail 0x1fc0..0x2000 (must NOT merge)
-            (0x3000, 2048), // adjacent higher address: tail 0x37c0..0x3800 (must NOT merge)
-            (0x2800, 2048), // identical tail 0x2fc0..0x3000 -> deduplicated
-            (0x5000, 16),   // sub-64-byte descriptor: tail 0x5000, len 16
-            (0x5000, 16),   // identical tail -> deduplicated
-            (0x9000, 0),    // empty -> skipped
-        ];
+        // Adjacent descriptors stay distinct with disjoint 64-byte scratch slots because
+        // `cuMemcpyBatchAsync_v2` can execute batch entries out of order.
+        plan_d2h_tail_fence_batch(
+            scratch,
+            &[0x1000_0000, 0x1000_1000, 0x2000_0000, 0x3000_0000],
+            &[4096, 4096, 0, 24],
+            &mut slots,
+            &mut tails,
+            &mut counts,
+        )
+        .unwrap();
         assert_eq!(
-            distinct_d2h_tail_fences(&spans, fence).unwrap(),
+            slots,
             vec![
-                (0x3000 - D2H_TAIL_FENCE_BYTES as u64, D2H_TAIL_FENCE_BYTES),
-                (0x2000 - D2H_TAIL_FENCE_BYTES as u64, D2H_TAIL_FENCE_BYTES),
-                (0x3800 - D2H_TAIL_FENCE_BYTES as u64, D2H_TAIL_FENCE_BYTES),
-                (0x5000, 16),
+                scratch,
+                scratch + D2H_TAIL_FENCE_BYTES as u64,
+                scratch + 2 * D2H_TAIL_FENCE_BYTES as u64,
             ]
         );
+        assert_eq!(
+            tails,
+            vec![
+                0x1000_0000 + 4096 - D2H_TAIL_FENCE_BYTES as u64,
+                0x1000_1000 + 4096 - D2H_TAIL_FENCE_BYTES as u64,
+                0x3000_0000,
+            ]
+        );
+        assert_eq!(counts, vec![D2H_TAIL_FENCE_BYTES, D2H_TAIL_FENCE_BYTES, 24]);
 
-        // Null base, null fence, or address overflow fails closed.
-        assert!(distinct_d2h_tail_fences(&[(0, 64)], fence).is_err());
-        assert!(distinct_d2h_tail_fences(&[(0x1000, 64)], 0).is_err());
-        assert!(distinct_d2h_tail_fences(&[(u64::MAX - 16, 32)], fence).is_err());
+        // Reusing scratch vectors clears prior entries rather than appending.
+        plan_d2h_tail_fence_batch(
+            scratch,
+            &[0x5000_0000],
+            &[128],
+            &mut slots,
+            &mut tails,
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!(slots, vec![scratch]);
+        assert_eq!(tails, vec![0x5000_0000 + 128 - D2H_TAIL_FENCE_BYTES as u64]);
+        assert_eq!(counts, vec![D2H_TAIL_FENCE_BYTES]);
+
+        // Mismatched lengths, excess entries, null base, null scratch, and overflow fail closed.
+        assert!(
+            plan_d2h_tail_fence_batch(
+                scratch,
+                &[0x1000],
+                &[64, 64],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+        let over_dst = vec![0x1000u64; BATCH_ENTRIES + 1];
+        let over_len = vec![64usize; BATCH_ENTRIES + 1];
+        assert!(
+            plan_d2h_tail_fence_batch(
+                scratch,
+                &over_dst,
+                &over_len,
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(scratch, &[0], &[64], &mut slots, &mut tails, &mut counts)
+                .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(0, &[0x1000], &[64], &mut slots, &mut tails, &mut counts)
+                .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(
+                scratch,
+                &[u64::MAX - 16],
+                &[32],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(
+                u64::MAX - 32,
+                &[0x1000, 0x2000],
+                &[64, 64],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
     }
 
     #[cfg(feature = "runtime-core")]
     #[test]
     #[ignore = "requires CUDA device 0"]
-    fn d2h_tail_fences_round_trip_uva_and_pinned_host_on_gpu() {
+    fn d2h_tail_fences_round_trip_batched_and_pinned_host_on_gpu() {
         use crate::runtime_core::driver::Driver as Loader;
         let loader = Loader::load().unwrap();
         let mut context = std::ptr::null_mut();
@@ -2531,7 +2673,8 @@ mod tests {
 
         let stream = Stream::open(context as usize, 0).unwrap();
         let event = stream.event().unwrap();
-        let fence = stream.alloc_device(D2H_TAIL_FENCE_BYTES).unwrap();
+        let mut batch_fence = D2hTailFenceBatch::allocate(&stream).unwrap();
+        let single_fence = stream.alloc_device(D2H_TAIL_FENCE_BYTES).unwrap();
         let src_dev = stream.alloc_device(256).unwrap();
         let mut host_a = stream.mapped_host_buffer(128).unwrap();
         let mut host_b = stream.mapped_host_buffer(128).unwrap();
@@ -2541,7 +2684,7 @@ mod tests {
         host_a.bytes_mut().copy_from_slice(&src_bytes[..128]);
         host_b.bytes_mut().copy_from_slice(&src_bytes[128..]);
         // Upload pattern into src_dev, zero both host buffers, then copy back via
-        // copy_batch and issue both UVA and pinned H2D tail fences before event sync.
+        // copy_batch and issue both batched and pinned-host H2D tail fences.
         unsafe {
             stream
                 .copy_htod_async(src_dev.ptr(), host_a.address() as *const c_void, 128)
@@ -2557,44 +2700,59 @@ mod tests {
             let srcs = [src_dev.ptr(), src_dev.ptr() + 128];
             let sizes = [128usize, 128usize];
             stream.copy_batch(&dsts, &srcs, &sizes).unwrap();
-            let fences =
-                distinct_d2h_tail_fences(&[(dsts[0], sizes[0]), (dsts[1], sizes[1])], fence.ptr())
-                    .unwrap();
-            assert_eq!(fences.len(), 2);
-            for (tail, count) in fences {
-                flush_d2h_tail_uva(&stream, &fence, tail, count).unwrap();
-            }
+            batch_fence.after_batch(&stream, &dsts, &sizes).unwrap();
             // Exercise cuMemcpyHtoDAsync_v2 tail fence as well.
-            flush_d2h_tail(&stream, &fence, host_a.address() as u64, sizes[0]).unwrap();
+            flush_d2h_tail(&stream, &single_fence, host_a.address() as u64, sizes[0]).unwrap();
             stream.record(&event).unwrap();
             event.synchronize().unwrap();
         }
         assert_eq!(host_a.bytes(), &src_bytes[..128]);
         assert_eq!(host_b.bytes(), &src_bytes[128..]);
 
-        // Confirm the final fence copy landed the trailing 64 bytes of host_a into fence.
-        let mut fence_readback = stream.host_buffer(D2H_TAIL_FENCE_BYTES).unwrap();
-        fence_readback.bytes_mut().fill(0);
+        // Confirm the batched tail reads landed each trailing 64 bytes into disjoint slots.
+        let mut batch_readback = stream.host_buffer(2 * D2H_TAIL_FENCE_BYTES).unwrap();
+        batch_readback.bytes_mut().fill(0);
+        let mut single_readback = stream.host_buffer(D2H_TAIL_FENCE_BYTES).unwrap();
+        single_readback.bytes_mut().fill(0);
         unsafe {
             stream
                 .copy_dtoh_async(
-                    fence_readback.address() as *mut c_void,
-                    fence.ptr(),
+                    batch_readback.address() as *mut c_void,
+                    batch_fence.scratch_ptr(),
+                    2 * D2H_TAIL_FENCE_BYTES,
+                )
+                .unwrap();
+            stream
+                .copy_dtoh_async(
+                    single_readback.address() as *mut c_void,
+                    single_fence.ptr(),
                     D2H_TAIL_FENCE_BYTES,
                 )
                 .unwrap();
             stream.synchronize().unwrap();
         }
-        assert_eq!(fence_readback.bytes(), &src_bytes[64..128]);
+        assert_eq!(
+            &batch_readback.bytes()[..D2H_TAIL_FENCE_BYTES],
+            &src_bytes[64..128]
+        );
+        assert_eq!(
+            &batch_readback.bytes()[D2H_TAIL_FENCE_BYTES..2 * D2H_TAIL_FENCE_BYTES],
+            &src_bytes[192..256]
+        );
+        assert_eq!(single_readback.bytes(), &src_bytes[64..128]);
 
-        // Exercise Stream::alloc_d2h_tail_fence on live device 0.
-        let _opt_fence = stream.alloc_d2h_tail_fence().unwrap();
+        // Confirm `open` and `alloc_d2h_tail_fence` agree with `needs_d2h_tail_fence`.
+        let expected = stream.needs_d2h_tail_fence().unwrap();
+        assert_eq!(D2hTailFenceBatch::open(&stream).unwrap().is_some(), expected);
+        assert_eq!(stream.alloc_d2h_tail_fence().unwrap().is_some(), expected);
 
-        drop(fence_readback);
+        drop(single_readback);
+        drop(batch_readback);
         drop(host_b);
         drop(host_a);
         drop(src_dev);
-        drop(fence);
+        drop(single_fence);
+        drop(batch_fence);
         drop(event);
         drop(stream);
         unsafe {
